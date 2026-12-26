@@ -49,7 +49,7 @@ cd PineNotch
 
 ## Option 3: No-Code Install (GitHub Releases)
 
-1. Download **`PineNotch-v1.1.0-macOS.dmg`** (or `.zip`) from the [latest Release](https://github.com/songguo-ai/PineNotch/releases/latest).
+1. Download **`PineNotch-v1.1.1-macOS.dmg`** (or `.zip`) from the [latest Release](https://github.com/songguo-ai/PineNotch/releases/latest).
 2. Open the `.dmg` and drag **`PineNotch.app`** into **`Applications`**.
 3. Launch **PineNotch** from Applications or Spotlight.
 

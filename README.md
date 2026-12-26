@@ -52,7 +52,7 @@ cd PineNotch
 
 不懂命令行也没关系，像装普通 Mac 软件一样 3 步搞定：
 
-1. 打开 [Releases 页面](https://github.com/songguo-ai/PineNotch/releases/latest)，下载最新 **`PineNotch-v1.1.0-macOS.dmg`**（或 `.zip`）。
+1. 打开 [Releases 页面](https://github.com/songguo-ai/PineNotch/releases/latest)，下载最新 **`PineNotch-v1.1.1-macOS.dmg`**（或 `.zip`）。
 2. 双击打开 `.dmg`，把 **`PineNotch.app`** 拖进右侧 **`Applications（应用程序）`** 文件夹。
 3. 在「应用程序」或聚焦搜索中打开 **松果灵动岛（PineNotch）**，顶部刘海区域即会出现灵动岛。
 

@@ -5,7 +5,7 @@ set -euo pipefail
 # 在线一键安装：
 #   curl -fsSL https://raw.githubusercontent.com/songguo-ai/PineNotch/main/scripts/install.sh | bash
 # 本地或指定选项：
-#   ./scripts/install.sh [--from-source] [--install-dir /Applications] [--version v1.1.0] [--no-launch] [--dry-run]
+#   ./scripts/install.sh [--from-source] [--install-dir /Applications] [--version v1.1.1] [--no-launch] [--dry-run]
 
 REPO="${PINENOTCH_REPO:-songguo-ai/PineNotch}"
 INSTALL_DIR="/Applications"
@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
 选项:
   --from-source         跳过 Release 下载，直接从源码本地编译安装
   --install-dir <目录>  自定义安装目录（默认：/Applications）
-  --version <标签>      安装指定 Release 版本（例如 v1.1.0）
+  --version <标签>      安装指定 Release 版本（例如 v1.1.1）
   --repo <owner/repo>   覆盖 GitHub 仓库地址（默认：songguo-ai/PineNotch）
   --no-launch           安装后不自动启动应用
   --dry-run             仅打印安装计划，不修改系统文件
@@ -111,7 +111,7 @@ die() {
     exit 1
 }
 
-# 解析出的锁定版本（形如 v1.1.0）；预编译包与源码回退都只认这个 tag
+# 解析出的锁定版本（形如 v1.1.1）；预编译包与源码回退都只认这个 tag
 LOCKED_TAG="$TARGET_VERSION"
 
 fetch_to() {
