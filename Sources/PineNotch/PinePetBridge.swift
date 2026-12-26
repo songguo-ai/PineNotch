@@ -1,0 +1,117 @@
+import Observation
+import SwiftUI
+
+/// 松鼠挂件与顶栏真实组件之间的桥：拍铃 → 真铃铛晃动；庆功 → 真绿气泡弹跳
+@MainActor
+@Observable
+final class PinePetBridge {
+    static let shared = PinePetBridge()
+
+    var bellRingTick: Int = 0
+    var bubbleHopTick: Int = 0
+    /// 试演时临时点亮的顶栏图标（当前没有真实橙铃 / 绿气泡时）
+    var demoIcon: PinePetDemoIcon?
+
+    /// 设置页演示按钮 → 挂件控制器（不参与视图观察）
+    @ObservationIgnored var onDemo: ((PinePetDemo) -> Void)?
+
+    private init() {}
+
+    func requestDemo(_ demo: PinePetDemo) {
+        onDemo?(demo)
+    }
+}
+
+enum PinePetDemoIcon: Equatable {
+    case bell, bubble
+}
+
+enum PinePetAnchorKind: Hashable {
+    case bell, bubble, check, demoBell, demoBubble, whisperBell, whisperBubble
+}
+
+/// 顶栏铃铛 / 气泡的实时中心（面板内容坐标：以面板窗口左上角为原点，单位 pt）。
+/// 不再相对「某个假定胶囊宽度」换算：胶囊被耳语 / 多徽标拉长或处于弹簧过渡时也不会错位。
+@MainActor
+enum PinePetAnchors {
+    private(set) static var points: [PinePetAnchorKind: CGPoint] = [:]
+
+    static func report(_ kind: PinePetAnchorKind, panelLocal p: CGPoint) {
+        guard p.x.isFinite, p.y.isFinite else { return }
+        points[kind] = p
+    }
+
+    static func clear(_ kind: PinePetAnchorKind) {
+        points[kind] = nil
+    }
+}
+
+/// 真实铃铛晃动：以顶部为轴左右摆，克制不夸张
+struct PinePetBellShake: ViewModifier {
+    func body(content: Content) -> some View {
+        content.keyframeAnimator(initialValue: 0.0, trigger: PinePetBridge.shared.bellRingTick) { view, angle in
+            view.rotationEffect(.degrees(angle), anchor: .top)
+        } keyframes: { _ in
+            KeyframeTrack {
+                CubicKeyframe(-16, duration: 0.06)
+                CubicKeyframe(13, duration: 0.08)
+                CubicKeyframe(-9, duration: 0.08)
+                CubicKeyframe(5, duration: 0.07)
+                CubicKeyframe(0, duration: 0.09)
+            }
+        }
+    }
+}
+
+/// 真实绿气泡弹跳
+struct PinePetBubbleHop: ViewModifier {
+    func body(content: Content) -> some View {
+        content.keyframeAnimator(initialValue: 0.0, trigger: PinePetBridge.shared.bubbleHopTick) { view, lift in
+            view
+                .offset(y: -lift)
+                .scaleEffect(1 + lift * 0.035, anchor: .bottom)
+        } keyframes: { _ in
+            KeyframeTrack {
+                CubicKeyframe(3.2, duration: 0.11)
+                CubicKeyframe(0, duration: 0.12)
+                CubicKeyframe(1.2, duration: 0.08)
+                CubicKeyframe(0, duration: 0.09)
+            }
+        }
+    }
+}
+
+/// 上报顶栏图标位置（坐标系 = 面板窗口内容，`.global` 即以面板左上为原点）
+struct PinePetAnchorReporter: ViewModifier {
+    let kind: PinePetAnchorKind
+
+    func body(content: Content) -> some View {
+        content.background(
+            GeometryReader { g in
+                let f = g.frame(in: .global)
+                Color.clear
+                    .onAppear { report(f) }
+                    .onChange(of: f) { _, nf in report(nf) }
+                    .onDisappear { PinePetAnchors.clear(kind) }
+            }
+        )
+    }
+
+    private func report(_ f: CGRect) {
+        PinePetAnchors.report(kind, panelLocal: CGPoint(x: f.midX, y: f.midY))
+    }
+}
+
+extension View {
+    /// 顶栏橙铃：接入松鼠拍铃（真实晃动 + 位置上报）
+    func pinePetBell(_ kind: PinePetAnchorKind = .bell) -> some View {
+        modifier(PinePetBellShake())
+            .modifier(PinePetAnchorReporter(kind: kind))
+    }
+
+    /// 顶栏绿气泡 / 完成勾：接入松鼠庆功（真实弹跳 + 位置上报）
+    func pinePetBubble(_ kind: PinePetAnchorKind = .bubble) -> some View {
+        modifier(PinePetBubbleHop())
+            .modifier(PinePetAnchorReporter(kind: kind))
+    }
+}
