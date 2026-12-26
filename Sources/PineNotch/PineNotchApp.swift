@@ -44,6 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.store.triggerWhisperDemo()
                 }
             }
+            if env["PINENOTCH_DEV_CELEBRATE_FLOW"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.store.triggerDevCelebrateFlowDemo()
+                }
+            }
         }
     }
 

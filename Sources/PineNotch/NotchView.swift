@@ -4429,6 +4429,11 @@ private struct NewReplySummaryCard: View {
                         .fixedSize()
                         .layoutPriority(2)
 
+                    let pillTextMaxWidth: CGFloat = {
+                        if queue.count == 4 { return isStandalone ? 76 : 70 }
+                        if queue.count > 4 { return 74 }
+                        return 82
+                    }()
                     ScrollViewReader { tabProxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 4) {
@@ -4443,7 +4448,7 @@ private struct NewReplySummaryCard: View {
                                                 .font(.system(size: 9, weight: selected ? .semibold : .regular))
                                                 .lineLimit(1)
                                                 .truncationMode(.tail)
-                                                .frame(maxWidth: 82, alignment: .leading)
+                                                .frame(maxWidth: pillTextMaxWidth, alignment: .leading)
                                         }
                                         .foregroundStyle(selected ? .black : .white.opacity(0.76))
                                         .padding(.horizontal, 6)
@@ -4459,6 +4464,17 @@ private struct NewReplySummaryCard: View {
                             }
                             .padding(.horizontal, 2)
                         }
+                        .overlay(alignment: .trailing) {
+                            if queue.count > 4 {
+                                LinearGradient(
+                                    colors: [Color.clear, Color.black.opacity(0.72)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: 14)
+                                .allowsHitTesting(false)
+                            }
+                        }
                         .onAppear {
                             tabProxy.scrollTo(banner.id, anchor: .center)
                         }
@@ -4469,8 +4485,8 @@ private struct NewReplySummaryCard: View {
                         }
                     }
 
-                    // 显式上一条 / 下一条翻页箭头，避免多于 4 项时左右裁切找不到首尾条目
-                    if queue.count >= 4 {
+                    // 显式上一条 / 下一条翻页箭头，仅在多于 4 项时出现，避免 4 项同屏时挤裁最右侧标签
+                    if queue.count > 4 {
                         HStack(spacing: 2) {
                             Button {
                                 onSelectIndex((activeIndex - 1 + queue.count) % queue.count)

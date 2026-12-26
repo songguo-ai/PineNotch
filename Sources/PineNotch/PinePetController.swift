@@ -105,9 +105,12 @@ final class PinePetController {
     // 业务联动
     private var gate = PinePetBusinessGate()
     private var lastBusinessPoll: Double = -1
-    /// 完成事件键要遍历并投影全部会话（含长文本判定），会话一多很贵：缓存 1.5 秒，庆功晚 1 秒无感
+    /// 仅当 NotchStore 完成版本号递增时才重算完成事件键：零稳态空转且新完成 0 延迟感知
     private var completionKeysCache: Set<String> = []
-    private var completionKeysAt: Double = -100
+    private var lastCompletionRevision: Int = -1
+    /// 布局脏检查缓存：胶囊与顶栏锚点未变时跳过逐帧 layoutWindow
+    private var lastLayoutCapsule: PinePetCapsule?
+    private var lastAnchorRevision: Int = -1
     private var demoHoldUntil: Double = 0
     private var demoHoldForCelebrate = false
     /// 等待面板收起、锚点稳定后再开演的试演
@@ -497,14 +500,14 @@ final class PinePetController {
         tick()
     }
 
-    /// 三档帧率：60（快速交互）/ 20（走路啃果逗果）/ 16（微风待机）；像素帧不变时 renderIfNeeded 直接跳过重绘
+    /// 三档帧率：60（快速交互）/ 20（走路啃果逗果）/ 12（微风待机）；像素帧不变时 renderIfNeeded 直接跳过重绘
     private func setRate(tier: Int) {
         guard rateTier != tier else { return }
         rateTier = tier
         switch tier {
         case 2: link?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         case 1: link?.preferredFrameRateRange = CAFrameRateRange(minimum: 18, maximum: 24, preferred: 20)
-        default: link?.preferredFrameRateRange = CAFrameRateRange(minimum: 12, maximum: 18, preferred: 16)
+        default: link?.preferredFrameRateRange = CAFrameRateRange(minimum: 8, maximum: 15, preferred: 12)
         }
     }
 
@@ -529,7 +532,9 @@ final class PinePetController {
         }
         handleCapsuleTransitions(capsule)
         let springMoving = advanceSmoothing(capsule, dt: rawDt, now: now)
-        layoutWindow(force: false)
+        if springMoving || capsule != lastLayoutCapsule || PinePetAnchors.revision != lastAnchorRevision {
+            layoutWindow(force: false)
+        }
         engine.panelOpen = capsule.isOpen
         advancePendingDemo(capsule, now: now)
         finishDemoIconIfNeeded(now: now)
@@ -679,6 +684,8 @@ final class PinePetController {
         if rangeChanged { engine.clampIntoRange() }
         seam = (Int((Double((bodyLeft + c.bottomRadius - ox) / px)).rounded(.up)),
                 Int((Double((bodyRight - c.bottomRadius - ox) / px)).rounded(.down)))
+        lastLayoutCapsule = c
+        lastAnchorRevision = PinePetAnchors.revision
     }
 
     private var seam: (Int, Int)?
@@ -690,7 +697,18 @@ final class PinePetController {
             || !store.pendingApprovals.isEmpty || !store.pendingQuestions.isEmpty
         let holding = pendingDemo != nil || now < demoHoldUntil || (demoHoldForCelebrate && engine.M.name == .celebrate)
         if !holding { demoHoldForCelebrate = false }
-        let blocked = holding || engine.M.name == .celebrate || engine.demoOn
+        // Whisper 轻通知展示与缩回动画期间暂缓庆功：等轻通知退场露出真实绿气泡 💬 瞬间立刻弹跳 + 翠绿波纹 + 滑出奖励松果；
+        // 常驻待办（🔔）期间仅在松鼠正在连拍橙铃的那 ~3s 暂缓，退回巡逻后立即允许新完成庆功！
+        let whisperSettling = (store.presentationMode == .whisper)
+            || (lastCapsule?.isWhisper == true)
+            || !(springWidth?.isSettled ?? true)
+        let blocked = holding
+            || engine.M.name == .celebrate
+            || engine.demoOn
+            || engine.isActivelyPattingBell
+            || engine.M.name == .tug
+            || engine.panelOpen
+            || whisperSettling
         // 待拍板期间又来了新的：让松鼠立刻重新跑回橙铃下完整催一次
         let urgentCount = store.orcaNeedsYouCount + store.pendingApprovals.count + store.pendingQuestions.count
         if urgentCount > lastUrgentCount && lastUrgentCount > 0 && engine.app == .decide && !holding {
@@ -698,8 +716,10 @@ final class PinePetController {
             wake()
         }
         lastUrgentCount = urgentCount
-        if now - completionKeysAt >= 1.5 {
-            completionKeysAt = now
+        // 等首轮会话基线建立完成后再锁定完成键，杜绝冷启动空集误触发
+        guard store.hasBootstrappedReplies else { return }
+        if store.completionEventRevision != lastCompletionRevision {
+            lastCompletionRevision = store.completionEventRevision
             completionKeysCache = store.completionEventKeys
         }
         let outputs = gate.update(now: now, urgent: urgent, running: store.runningCount > 0,

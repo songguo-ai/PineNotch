@@ -198,12 +198,15 @@ enum AgentCollectors {
                         orcaIsBot: o.orcaIsBot,
                         orcaUnread: o.orcaUnread,
                         orcaNeedsYouTitle: o.orcaNeedsYouTitle,
+                        orcaNeedsYouFingerprint: o.orcaNeedsYouFingerprint,
+                        isExplicitBlockingWait: o.isExplicitBlockingWait,
                         orcaBotName: o.orcaBotName,
                         orcaIsBotHome: o.orcaIsBotHome,
                         orcaIsBotWorker: o.orcaIsBotWorker,
                         orcaTabLabel: o.orcaTabLabel,
                         activeSubagentHint: o.activeSubagentHint,
                         conciseSummaryLine: o.conciseSummaryLine ?? match.conciseSummaryLine,
+                        lastErrorText: o.lastErrorText,
                         lastActivity: max(o.lastActivity, match.lastActivity),
                         statusDetail: o.statusDetail
                     )

@@ -193,12 +193,15 @@ struct PinePetBusinessGate {
 
         let idle = idleSince.map { now - $0 >= idleDelay } ?? false
         let target: PinePetApp = deciding ? .decide : (idle ? .idle : .working)
+        let justEnteredDecide = (target == .decide && stableApp != .decide)
         if target != stableApp {
             stableApp = target
             out.append(.setApp(target))
         }
 
-        if pendingCelebration && target != .decide && !blocked && now - lastCelebrate >= celebrateCooldown {
+        // 不再以 target != .decide 永久锁死庆功：常驻待拍板（🔔 3）期间松鼠已退回巡逻时，
+        // 新完成/待回复仍可立即摘果庆功；仅在刚切入拍板这一帧或调用方传入 blocked（正在连拍橙铃/拔河/耳语收起中/试演）时顺延
+        if pendingCelebration && !justEnteredDecide && !blocked && now - lastCelebrate >= celebrateCooldown {
             pendingCelebration = false
             lastCelebrate = now
             out.append(.celebrate)

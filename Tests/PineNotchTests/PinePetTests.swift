@@ -592,14 +592,125 @@ struct PinePetBusinessGateTests {
         #expect(out.isEmpty, "只补一次")
     }
 
-    @Test("拍板期间新完成暂存，不打断拍铃")
-    func noCelebrateWhileDeciding() {
+    @Test("正在连拍橙铃时新完成暂存，退回巡逻后即使常驻 🔔 3 仍在也立刻补发庆功")
+    func celebrateAllowedDuringPersistentDecideAfterBellBurst() {
         var g = PinePetBusinessGate()
         _ = g.update(now: 0, urgent: true, running: true, completionKeys: [])
-        _ = g.update(now: 1, urgent: true, running: true, completionKeys: [])
-        let o2 = g.update(now: 6, urgent: true, running: true, completionKeys: ["x#1"])
-        #expect(!o2.contains(.celebrate))
+        // t=1.0 刚切入拍板态，连拍橙铃中（blocked = true）：新完成先暂存不打断拍铃
+        let o1 = g.update(now: 1, urgent: true, running: true, completionKeys: [])
+        #expect(o1 == [.setApp(.decide)])
+        let o2 = g.update(now: 2, urgent: true, running: true, completionKeys: ["x#1"], blocked: true)
+        #expect(!o2.contains(.celebrate), "正在连拍橙铃的 3 秒内不得打断拍铃")
         #expect(g.pendingCelebration)
+
+        // t=6.0 松鼠已拍完退回盯/巡逻（blocked = false），即便顶栏仍有常驻 🔔 3（urgent = true），必须立刻放行庆功！
+        let o3 = g.update(now: 6, urgent: true, running: true, completionKeys: ["x#1"], blocked: false)
+        #expect(o3 == [.celebrate], "常驻待拍板不得永久卡死新完成庆功")
+        #expect(!g.pendingCelebration)
+    }
+
+    @Test("常驻 🔔 3 期间：松鼠退回巡逻后新待回复触发庆功，且庆功收尾不立刻重拍橙铃")
+    @MainActor
+    func persistentDecideCelebratesAndSettlesQuietly() {
+        let h = PetHarness()
+        let e = h.e
+        var g = PinePetBusinessGate()
+        var t = 0.0
+
+        // 1. 常驻 3 条待拍板上线：先连拍 3 下，再等待退回巡逻
+        _ = g.update(now: t, urgent: true, running: true, completionKeys: ["old#1"])
+        t += 0.6
+        let enter = g.update(now: t, urgent: true, running: true, completionKeys: ["old#1"])
+        #expect(enter == [.setApp(.decide)])
+        e.setApp(.decide)
+        h.run(12.0) // 拍完 3 下 + 盯完 7 秒 → 叹气退回巡逻
+        t += 12.0
+        #expect(!e.isActivelyPattingBell, "松鼠应已退回巡逻，不再处于连拍高潮")
+        let bellsBeforeCelebrate = h.rings
+
+        // 2. 常驻 🔔 3 仍在，此时新任务完成进入「待你回复」
+        let out = g.update(now: t, urgent: true, running: true, completionKeys: ["old#1", "taskA#reply:turn1"], blocked: e.isActivelyPattingBell)
+        #expect(out == [.celebrate], "常驻待拍板巡逻态下新待回复必须触发庆功")
+        #expect(e.requestCelebrate())
+        #expect(e.M.name == .celebrate)
+
+        // 3. 跑完整个摘果庆功，验证绿气泡弹跳 + 庆功收尾静默回到 .decide 且不会立刻回头再拍 3 下橙铃
+        h.run(7.5)
+        #expect(h.hops >= 1, "真实绿气泡必须弹跳")
+        #expect(e.M.name != .celebrate)
+        e.settleAppSilently(g.stableApp)
+        #expect(e.app == .decide)
+        h.run(3.0)
+        #expect(h.rings == bellsBeforeCelebrate, "庆功刚结束静默回 .decide 不应立刻回头重拍 3 下")
+    }
+
+    @Test("同一会话再次完成新一轮回复（即使回复短句相同、凭新回合令牌）也必须再次触发庆功")
+    func sameSessionSecondTurnCelebratesAgain() {
+        var g = PinePetBusinessGate()
+        _ = g.update(now: 0, urgent: false, running: true, completionKeys: ["s1#fp0"])
+        // 第 1 轮完成
+        let r1 = g.update(now: 1, urgent: false, running: true, completionKeys: ["s1#reply:turn-1", "s1#len:10:p:same:s:same"])
+        #expect(r1 == [.celebrate])
+        // 冷却过后，同一会话再次完成第 2 轮（即便文本指纹一致，新 banner 令牌不同也必触发）
+        let r2 = g.update(now: 6.5, urgent: false, running: true, completionKeys: ["s1#reply:turn-2", "s1#len:10:p:same:s:same"])
+        #expect(r2 == [.celebrate])
+    }
+
+    @Test("完整链路：任务完成 → Whisper「待你回复 ✓」暂缓 → 缩回露出绿气泡 💬 瞬间立刻弹跳 + 翠绿波纹 + 摘果庆功")
+    @MainActor
+    func whisperRetractThenCelebrateUnderLiveGreenBubble() {
+        let h = PetHarness()
+        let e = h.e
+        var g = PinePetBusinessGate()
+
+        // 建立冷启动基线
+        _ = g.update(now: 0, urgent: true, running: true, completionKeys: [])
+        _ = g.update(now: 0.6, urgent: true, running: true, completionKeys: [])
+        e.setApp(.decide)
+        h.run(12.0) // 常驻 🔔 下松鼠已退回巡逻
+
+        // t=13.0 任务完成：同时拉出 Whisper「待你回复 ✓」（持续 2.5s），期间 whisperSettling=true 暂缓庆功
+        let duringWhisper = g.update(now: 13.0, urgent: true, running: true, completionKeys: ["s-new#reply:u1"], blocked: true)
+        #expect(duringWhisper.isEmpty)
+        #expect(g.pendingCelebration)
+
+        // t=15.8 Whisper 缩回，常规收起态 353pt 露出真实绿气泡 💬，上报真实屏幕锚点
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let cx: CGFloat = 756
+        let px: CGFloat = 1.15
+        let layout = PinePetOverlayLayout.compute(
+            centerX: cx, bottom: screen.maxY - 33, maxWindowWidth: 608,
+            screen: screen, px: px, backingScale: 2,
+            edgeArt: 16, belowArt: 44, sideMarginPt: 40
+        )
+        let realBubbleScreen = CGPoint(x: cx + 148, y: screen.maxY - 16.5)
+        e.G = PinePetAnchorMath.engineGeometry(
+            base: e.G, centerX: cx, bodyWidth: 337, bottomRadius: 12,
+            frame: layout.frame, px: px, bw: layout.bw, bh: layout.bh, edgeArt: 16,
+            bell: CGPoint(x: cx + 114, y: screen.maxY - 16.5),
+            bubble: realBubbleScreen,
+            fallback: realBubbleScreen
+        )
+
+        // Whisper 收回稳定 → blocked=false → 立刻触发庆功
+        let afterRetract = g.update(now: 15.8, urgent: true, running: true, completionKeys: ["s-new#reply:u1"], blocked: false)
+        #expect(afterRetract == [.celebrate])
+        #expect(e.requestCelebrate())
+        h.run(0.08)
+
+        // 校验：真实绿气泡弹跳 + 双层翠绿波纹精确落在绿气泡正中（<= 2pt）+ 奖励松果滑出
+        #expect(h.hops >= 1, "绿气泡必须弹跳")
+        #expect(e.G.bubAnchored, "绿气泡锚点必须有效")
+        let greenRings = e.fx.filter { $0.type == .ring && $0.col == 0x8CF5A8 }
+        #expect(greenRings.count == 2, "必须生成双层翠绿波纹")
+        let ringScreenX = PinePetAnchorMath.screenX(canvasX: greenRings[0].x, ox: layout.frame.minX, px: px)
+        #expect(abs(ringScreenX - realBubbleScreen.x) <= 2.0, "翠绿波纹必须对准绿气泡正中（差 \(abs(ringScreenX - realBubbleScreen.x))pt）")
+        #expect(e.gift.on, "暖金奖励松果必须滑出")
+
+        // 跑完全程：松鼠冲过去摘果连啃三口鼓腮冒爱心
+        h.run(7.0)
+        #expect(h.hops >= 2, "摘果瞬间绿气泡再次弹跳")
+        #expect(e.M.name != .celebrate, "庆功自然收尾回巡逻")
     }
 
     @Test("无任务运行 45 秒后打盹，有任务立即醒来")

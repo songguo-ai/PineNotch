@@ -702,12 +702,21 @@ final class PinePetEngine {
         return true
     }
 
-    /// 业务完成态结束后静默回到常态（不打断当前小动作）
+    /// 仅在松鼠冲向橙铃并连续拍铃的那 ~3 秒高潮动作期间为真；
+    /// 眼巴巴盯或已退回巡逻撒欢时为假，避免常驻待办永久卡死「待你回复 / 已完成」摘果庆功
+    var isActivelyPattingBell: Bool {
+        M.name == .pat && (M.ph == .dash || M.ph == .hits || M.ph == .back)
+    }
+
+    /// 业务完成态结束后静默回到常态（不打断当前小动作；常驻待办仍在时保持休息节律，不立刻重拍 3 下）
     func settleAppSilently(_ a: PinePetApp) {
         guard app != a else { return }
-        if a == .working && app == .done {
-            app = .working
+        if app == .done && (a == .working || a == .decide) {
+            app = a
             celebratePending = false
+            if a == .decide {
+                decideRestUntil = max(decideRestUntil, now + rnd(35, 45))
+            }
             return
         }
         setApp(a)

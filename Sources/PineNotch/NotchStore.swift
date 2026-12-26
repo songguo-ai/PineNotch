@@ -328,6 +328,12 @@ final class NotchStore {
     /// 记录用户主动点「回窗口答」或正在提交中的日志驱动提问 ID（如 `agy-ask:<convId>:<step>`），避免重复弹出
     private var dismissedQuestionIds: Set<String> = []
     private var didBootstrapReplies = false
+    /// 是否已完成首次会话/回复基线建立（供松鼠业务闸门对齐冷启动基线，避免启动空集误触发或漏首轮）
+    var hasBootstrappedReplies: Bool { didBootstrapReplies }
+    /// 完成事件版本号：仅在会话刷新、待回复更新或新完成入队时递增，松鼠按版本号增量读取，零空转开销且无 1.5s 滞后
+    @ObservationIgnored private(set) var completionEventRevision: Int = 0
+    /// 本次运行期间由 detectNewReplies 捕获的新完成回合令牌（覆盖同会话再次回复相同短句及本页纯完成，上限 64 条）
+    @ObservationIgnored private var recentCompletionTokens: [String] = []
     /// 记录各会话上次上下文健康档位（normal=0, warn=1, drift/danger=2），升档时自动弹窗预警
     private var lastContextLevelRanks: [String: Int] = [:]
     private var didBootstrapLevels = false
@@ -636,6 +642,19 @@ final class NotchStore {
         actionableUrgentSessions.filter { $0.orcaNeedsYouTitle != nil }.count
     }
 
+    /// 持久化队列留存唯一真源：凡仍处于有效待拍板 / 等待审批 / 手动钉住 / 活跃报错的非子工人、非运行中会话，
+    /// 永久豁免常规 24h/30m TTL、临时无终稿核销与 10 条上限裁剪，彻底杜绝打开「需你拍板」数秒后最右侧旧任务被后台刷新蒸发
+    func isPersistentPendingSession(_ session: AgentSessionItem, now: Date = Date()) -> Bool {
+        if isSessionPinned(session.id) { return true }
+        guard !session.orcaIsBotWorker, session.state != .running else { return false }
+        if isSessionReviewConfirmed(session) { return false }
+        if session.orcaNeedsYouTitle != nil || session.state == .waitingApproval { return true }
+        if session.lastErrorText != nil && (session.orcaUnread || now.timeIntervalSince(session.lastActivity) < 12 * 3600) {
+            return true
+        }
+        return false
+    }
+
     func isSessionPinned(_ sessionId: String) -> Bool {
         pinnedSessionIds.contains(sessionId)
     }
@@ -757,25 +776,36 @@ final class NotchStore {
 
     var fyiCompletedCount: Int { fyiCompletedSessions.count }
 
-    /// 松鼠庆功用：当前所有「完成事件」的唯一标识（会话 ID + 回复指纹）。
-    /// 按事件而非数量判断新完成，「一条读完、一条新完成」同数换单也能识别；只在内存中比较，不外发
+    /// 松鼠庆功用：当前所有「完成事件」的唯一标识（会话 ID + 回复指纹 / 回合令牌）。
+    /// 按事件而非数量判断新完成，「一条读完、一条新完成」及「同一会话再次完成新一轮回复」都能精准识别；只在内存中比较，不外发
     var completionEventKeys: Set<String> {
-        var keys = Set<String>()
+        var keys = Set(recentCompletionTokens)
         let byId = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let bellIds = Set(sessions.filter { $0.orcaNeedsYouTitle != nil || $0.state == .waitingApproval }.map(\.id))
         let errorIds = Set(errorSessions.map(\.id))
-        func add(_ id: String) {
+        func add(_ id: String, suffix: String? = nil) {
             guard !bellIds.contains(id), !errorIds.contains(id) else { return }
+            if let suffix, !suffix.isEmpty {
+                keys.insert("\(id)#\(suffix)")
+            }
             if let s = byId[id] {
-                keys.insert("\(id)#\(replyFingerprint(for: s).hashValue)")
-            } else {
+                keys.insert("\(id)#\(replyFingerprint(for: s))")
+            } else if suffix == nil {
                 keys.insert("\(id)#pending")
             }
         }
-        for b in pendingReplies where !b.isErrorAlert { add(b.sessionItemId) }
+        for b in pendingReplies where !b.isErrorAlert { add(b.sessionItemId, suffix: "reply:\(b.id)") }
         for s in sessions where isSessionPendingReview(s) { add(s.id) }
         for s in fyiCompletedSessions { add(s.id) }
         return keys
+    }
+
+    private func recordCompletionToken(_ token: String) {
+        recentCompletionTokens.append(token)
+        if recentCompletionTokens.count > 64 {
+            recentCompletionTokens.removeFirst(recentCompletionTokens.count - 64)
+        }
+        completionEventRevision &+= 1
     }
 
     func dismissFyiSession(_ session: AgentSessionItem) {
@@ -1674,6 +1704,41 @@ final class NotchStore {
         )
     }
 
+    /// 仅限隔离开发验收（PINENOTCH_HOME + PINENOTCH_DEV_CELEBRATE_FLOW=1）：
+    /// 注入一条「待你回复」新完成事件 + 触发 Whisper「待你回复 ✓」，验证 Whisper 缩回露出 💬 后在常驻 🔔 下自动摘果庆功
+    func triggerDevCelebrateFlowDemo() {
+        didBootstrapReplies = true
+        let sid = "dev-celebrate:\(UUID().uuidString.prefix(8))"
+        let banner = NewReplyBanner(
+            id: UUID().uuidString,
+            sessionItemId: sid,
+            rawSessionId: sid,
+            vendor: .antigravity,
+            title: "Demo Task",
+            cwd: nil,
+            summaryParagraph: "任务已完成，请确认下一步。",
+            fullReply: "任务已完成，请确认下一步？",
+            imagePaths: [],
+            recommendation: .none,
+            contextLabel: nil,
+            orcaSessionId: nil,
+            orcaWorktreeId: nil,
+            orcaBadgeText: nil,
+            needsUserReply: true,
+            timestamp: Date()
+        )
+        pendingReplies.insert(banner, at: 0)
+        recordCompletionToken("reply:\(banner.id)")
+        showWhisperNotice(
+            vendor: .antigravity,
+            leftText: "Antigravity",
+            rightText: "待你回复 ✓",
+            tone: .completed,
+            sessionId: sid,
+            duration: 2.0
+        )
+    }
+
     /// 全局快捷键盲操呼出准备：自动定位到最新待回复条或焦点/活跃会话并触发输入框自动聚焦
     func prepareBlindQuickReply() -> Bool {
         showSettingsOverlay = false
@@ -2226,6 +2291,41 @@ final class NotchStore {
         )
     }
 
+    /// 按持久化真源裁剪 `pendingReplies`：所有待拍板 / 等待审批 / 报错 / 钉住项及当前锁定阅读项永不被上限裁掉，
+    /// 仅对超出上限的普通待回复条目从尾部裁剪，避免普通消息刷屏把最右侧拍板任务挤丢
+    func trimPendingRepliesIfNeeded(
+        protectingSessionId: String? = nil,
+        using referenceSessions: [AgentSessionItem]? = nil,
+        maxRegularCount: Int = 10,
+        now: Date = Date()
+    ) {
+        guard pendingReplies.count > maxRegularCount else { return }
+        let sourceSessions = referenceSessions ?? sessions
+        let sessionMap = Dictionary(
+            sourceSessions.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.lastActivity >= b.lastActivity ? a : b }
+        )
+        var kept: [NewReplyBanner] = []
+        var regularCount = 0
+        for banner in pendingReplies {
+            let isProtected: Bool = {
+                if let lockId = protectingSessionId, banner.sessionItemId == lockId { return true }
+                if banner.isErrorAlert { return true }
+                if let live = sessionMap[banner.sessionItemId], isPersistentPendingSession(live, now: now) {
+                    return true
+                }
+                return false
+            }()
+            if isProtected {
+                kept.append(banner)
+            } else if regularCount < maxRegularCount {
+                kept.append(banner)
+                regularCount += 1
+            }
+        }
+        pendingReplies = kept
+    }
+
     @discardableResult
     private func ensureBannerInPendingReplies(for session: AgentSessionItem, moveToFront: Bool = false) -> Int {
         if let existingIdx = pendingReplies.firstIndex(where: { $0.sessionItemId == session.id }) {
@@ -2239,13 +2339,11 @@ final class NotchStore {
         let banner = makeReplyBanner(from: session)
         if moveToFront {
             pendingReplies.insert(banner, at: 0)
-            if pendingReplies.count > 10 { pendingReplies = Array(pendingReplies.prefix(10)) }
-            return 0
         } else {
             pendingReplies.append(banner)
-            if pendingReplies.count > 10 { pendingReplies = Array(pendingReplies.prefix(10)) }
-            return pendingReplies.count - 1
         }
+        trimPendingRepliesIfNeeded(protectingSessionId: session.id)
+        return pendingReplies.firstIndex(where: { $0.sessionItemId == session.id }) ?? 0
     }
 
     func selectScopedReplyIndex(_ scopedIndex: Int) {
@@ -2712,6 +2810,139 @@ final class NotchStore {
         refreshNow(forceOrcaFresh: true, forceNativeFresh: true)
     }
 
+    private func refreshedPendingReplyBanner(_ banner: NewReplyBanner, from liveSession: AgentSessionItem) -> NewReplyBanner {
+        let liveCtxLabel = liveSession.contextUsedTokens > 0 ? liveSession.formattedTokens : nil
+        let liveRec = liveSession.effectiveRecommendation(warn: settings.contextWarnPercent, critical: settings.contextCriticalPercent)
+        let liveIsError = banner.isErrorAlert || (liveSession.lastErrorText != nil)
+        guard liveSession.title != banner.title
+            || liveRec != banner.recommendation
+            || liveCtxLabel != banner.contextLabel
+            || liveIsError != banner.isErrorAlert else {
+            return banner
+        }
+        return NewReplyBanner(
+            id: banner.id,
+            sessionItemId: banner.sessionItemId,
+            rawSessionId: banner.rawSessionId,
+            vendor: banner.vendor,
+            title: liveSession.title,
+            cwd: liveSession.cwd,
+            summaryParagraph: banner.summaryParagraph,
+            fullReply: banner.fullReply,
+            imagePaths: banner.imagePaths,
+            recommendation: liveRec,
+            contextLabel: liveCtxLabel,
+            orcaSessionId: liveSession.orcaSessionId ?? banner.orcaSessionId,
+            orcaWorktreeId: liveSession.orcaWorktreeId ?? banner.orcaWorktreeId,
+            orcaBadgeText: liveSession.orcaBadgeText ?? banner.orcaBadgeText,
+            needsUserReply: banner.needsUserReply,
+            isErrorAlert: liveIsError,
+            timestamp: banner.timestamp
+        )
+    }
+
+    /// 队列后台核销与作用域对齐（单一真源）：
+    /// - 持久化真卡点（待拍板 / 等待审批 / 手动钉住 / 活跃报错）永久豁免 24h/30m 常规 TTL 与无终稿核销，绝不蒸发最右侧旧任务；
+    /// - 用户停留在「需你拍板 / 执行报错」独立单卡时，自动补齐该作用域内最新活跃但尚未入队的条目，计数与列表 100% 对齐。
+    func pruneAndSyncPendingReplies(with latestSessions: [AgentSessionItem], now: Date = Date()) {
+        let sessionMap = Dictionary(
+            latestSessions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, second in first.lastActivity >= second.lastActivity ? first : second }
+        )
+        let lockedSessionId = presentationMode.isBanner
+            ? activeScopedReplyBanner?.sessionItemId
+            : activeReplyBanner?.sessionItemId
+
+        var updatedQueue: [NewReplyBanner] = []
+        if !pendingReplies.isEmpty {
+            for banner in pendingReplies {
+                // 用户正在岛内阅读单卡或打字回复的当前卡片，绝对不被后台轮询/后台任务唤醒原地闪关抢走！
+                if (isTypingReply || presentationMode.isBanner) && banner.sessionItemId == lockedSessionId {
+                    if let liveSession = sessionMap[banner.sessionItemId] {
+                        updatedQueue.append(refreshedPendingReplyBanner(banner, from: liveSession))
+                    } else {
+                        updatedQueue.append(banner)
+                    }
+                    continue
+                }
+                guard let liveSession = sessionMap[banner.sessionItemId] else {
+                    // 已从 Orca 消失/关闭的会话立即清出顶部直回卡，不残留死条目
+                    continue
+                }
+                // 持久化待办项（needs_you / waitingApproval / pinned / 活跃报错）：永久豁免 TTL、临时无终稿与已读核销
+                if isPersistentPendingSession(liveSession, now: now) {
+                    updatedQueue.append(refreshedPendingReplyBanner(banner, from: liveSession))
+                    continue
+                }
+                let age = now.timeIntervalSince(banner.timestamp)
+                let ttl: TimeInterval = settings.requireManualReviewConfirm ? 86400 : 1800
+                if age > ttl {
+                    continue
+                }
+                // 关闭「手动确认完成」时，保持旧自动已读逻辑；开启时仅在用户实际回复或点「确认完成」后才核销
+                if !settings.requireManualReviewConfirm,
+                   presentationMode == .collapsed,
+                   !isTypingReply,
+                   banner.sessionItemId == focusedSessionId,
+                   age > 8 {
+                    continue
+                }
+                // 只要该会话重新进入执行中、属于 Bot 子工人，或最新日志已不是等待回复的终稿 → 立刻核销
+                if liveSession.state == .running || liveSession.orcaIsBotWorker || liveSession.finalTurnReply == nil {
+                    continue
+                }
+                // 若该轮回复已被用户手动确认完成，同步核销
+                if isSessionReviewConfirmed(liveSession) {
+                    continue
+                }
+                // 若降级为纯汇报且未被手动钉住、且不是报错异常 → 不再占用顶部直回/报错卡
+                if !isDecisionTurn(liveSession) && !isSessionPinned(liveSession.id) && liveSession.lastErrorText == nil {
+                    continue
+                }
+                // 关闭手动确认模式时，才按 Orca 原生已读自动核销
+                if !settings.requireManualReviewConfirm && liveSession.isOrcaSession && !liveSession.orcaUnread {
+                    if liveSession.id == focusedSessionId || (presentationMode == .collapsed && age > 12) {
+                        continue
+                    }
+                }
+                updatedQueue.append(refreshedPendingReplyBanner(banner, from: liveSession))
+            }
+        }
+
+        // 用户停留在独立「需你拍板 / 执行报错」单卡时，确保该作用域所有活跃真源项都在队列中（不打断当前阅读焦点）
+        if presentationMode.isBanner {
+            let scopedBackfill: [AgentSessionItem] = {
+                switch bannerReplyScope {
+                case .urgentBellOnly:
+                    return latestSessions
+                        .filter { !$0.orcaIsBotWorker && $0.state != .running && ($0.orcaNeedsYouTitle != nil || $0.state == .waitingApproval) && !isSessionReviewConfirmed($0) }
+                        .sorted { $0.lastActivity > $1.lastActivity }
+                case .errorAlertOnly:
+                    return latestSessions
+                        .filter { !$0.orcaIsBotWorker && $0.state != .running && $0.lastErrorText != nil && !isSessionReviewConfirmed($0) && ($0.orcaUnread || now.timeIntervalSince($0.lastActivity) < 12 * 3600) }
+                        .sorted { $0.lastActivity > $1.lastActivity }
+                case .all, .regularChatOnly:
+                    return []
+                }
+            }()
+            if !scopedBackfill.isEmpty {
+                let existingIds = Set(updatedQueue.map(\.sessionItemId))
+                for s in scopedBackfill where !existingIds.contains(s.id) {
+                    updatedQueue.append(makeReplyBanner(from: s))
+                }
+            }
+        }
+
+        if updatedQueue != pendingReplies {
+            pendingReplies = updatedQueue
+            if let locked = lockedSessionId,
+               let keptIdx = pendingReplies.firstIndex(where: { $0.sessionItemId == locked }) {
+                activeReplyIndex = keptIdx
+            }
+            reconcileBannerAfterQueueMutation()
+        }
+    }
+
     /// 检测整轮真正完成的 AI 回复 + 实时反向同步“已在客户端处理”的会话：
     /// - 若待回复队列中的某会话已在原客户端发了新指令或重新进入运行态（state == .running 或 finalTurnReply == nil），自动实时消卡
     /// - 同步刷新队列卡片上的推荐策略与图片附件，避免状态陈旧
@@ -2792,101 +3023,8 @@ final class NotchStore {
             }
         }
 
-        // 1. 反向实时核销：
-        //    - 用户已在原客户端直接回复或重新跑起来的会话 → 立即核销
-        //    - 用户此刻正停在对应 AI 窗口浏览该会话超过 8 秒（且未在灵动岛打字）→ 自动视为已读核销
-        //    - 超过 30 分钟未处理的过期提醒（或已被过滤的后台子会话超过 10 分钟）→ 自动移出顶部未读红点队列（仍可在会话列表查看）
-        if !pendingReplies.isEmpty {
-            let now = Date()
-            let sessionMap = Dictionary(
-                latestSessions.map { ($0.id, $0) },
-                uniquingKeysWith: { first, second in first.lastActivity >= second.lastActivity ? first : second }
-            )
-            let lockedSessionId = presentationMode.isBanner
-                ? activeScopedReplyBanner?.sessionItemId
-                : activeReplyBanner?.sessionItemId
-
-            var updatedQueue: [NewReplyBanner] = []
-            for banner in pendingReplies {
-                // 用户正在岛内阅读单卡或打字回复的当前卡片，绝对不被后台轮询/后台任务唤醒原地闪关抢走！
-                if (isTypingReply || presentationMode.isBanner) && banner.sessionItemId == lockedSessionId {
-                    updatedQueue.append(banner)
-                    continue
-                }
-                let age = now.timeIntervalSince(banner.timestamp)
-                let ttl: TimeInterval = settings.requireManualReviewConfirm ? 86400 : 1800
-                if age > ttl {
-                    continue
-                }
-                // 关闭「手动确认完成」时，保持旧自动已读逻辑；开启时仅在用户实际回复或点「确认完成」后才核销
-                if !settings.requireManualReviewConfirm,
-                   presentationMode == .collapsed,
-                   !isTypingReply,
-                   banner.sessionItemId == focusedSessionId,
-                   age > 8 {
-                    continue
-                }
-                if let liveSession = sessionMap[banner.sessionItemId] {
-                    // 只要该会话重新进入执行中、属于 Bot 子工人，或最新日志已不是等待回复的终稿 → 立刻核销
-                    if liveSession.state == .running || liveSession.orcaIsBotWorker || liveSession.finalTurnReply == nil {
-                        continue
-                    }
-                    // 若该轮回复已被用户手动确认完成，同步核销
-                    if isSessionReviewConfirmed(liveSession) {
-                        continue
-                    }
-                    // 若降级为纯汇报且未被手动钉住、且不是报错异常 → 不再占用顶部直回/报错卡
-                    if !isDecisionTurn(liveSession) && !isSessionPinned(liveSession.id) && liveSession.lastErrorText == nil {
-                        continue
-                    }
-                    // 关闭手动确认模式时，才按 Orca 原生已读自动核销
-                    if !settings.requireManualReviewConfirm && liveSession.isOrcaSession && !liveSession.orcaUnread {
-                        if liveSession.id == focusedSessionId || (presentationMode == .collapsed && age > 12) {
-                            continue
-                        }
-                    }
-                    // 同步按当前阈值实时计算的上下文建议
-                    let liveCtxLabel = liveSession.contextUsedTokens > 0 ? liveSession.formattedTokens : nil
-                    let liveRec = liveSession.effectiveRecommendation(warn: settings.contextWarnPercent, critical: settings.contextCriticalPercent)
-                    if liveRec != banner.recommendation
-                        || liveCtxLabel != banner.contextLabel {
-                        updatedQueue.append(NewReplyBanner(
-                            id: banner.id,
-                            sessionItemId: banner.sessionItemId,
-                            rawSessionId: banner.rawSessionId,
-                            vendor: banner.vendor,
-                            title: liveSession.title,
-                            cwd: liveSession.cwd,
-                            summaryParagraph: banner.summaryParagraph,
-                            fullReply: banner.fullReply,
-                            imagePaths: banner.imagePaths,
-                            recommendation: liveRec,
-                            contextLabel: liveCtxLabel,
-                            orcaSessionId: liveSession.orcaSessionId ?? banner.orcaSessionId,
-                            orcaWorktreeId: liveSession.orcaWorktreeId ?? banner.orcaWorktreeId,
-                            orcaBadgeText: liveSession.orcaBadgeText ?? banner.orcaBadgeText,
-                            needsUserReply: banner.needsUserReply,
-                            isErrorAlert: banner.isErrorAlert || (liveSession.lastErrorText != nil),
-                            timestamp: banner.timestamp
-                        ))
-                        continue
-                    }
-                } else {
-                    // 已从 Orca 消失/关闭的会话立即清出顶部直回卡，不残留死条目
-                    continue
-                }
-                updatedQueue.append(banner)
-            }
-
-            if updatedQueue != pendingReplies {
-                pendingReplies = updatedQueue
-                if let locked = lockedSessionId,
-                   let keptIdx = pendingReplies.firstIndex(where: { $0.sessionItemId == locked }) {
-                    activeReplyIndex = keptIdx
-                }
-                reconcileBannerAfterQueueMutation()
-            }
-        }
+        // 1. 反向实时核销与作用域对齐
+        pruneAndSyncPendingReplies(with: latestSessions)
 
         // 2. 入队本轮新真正完成的会话（只要某会话重新进入执行中/未终稿，立刻清掉旧指纹，确保下一轮即使回复相同短句也能正常弹出）
         var newlyFinished: [AgentSessionItem] = []
@@ -2937,7 +3075,7 @@ final class NotchStore {
             let isViewingThisReadPage = (s.id == focusedSessionId && s.isOrcaSession && !s.orcaUnread)
             let needsReply = AgentCollectors.needsUserReplyDecision(finalReply)
             if needsReply || s.orcaNeedsYouTitle != nil {
-                if !settings.requireManualReviewConfirm && isViewingThisReadPage {
+                if !settings.requireManualReviewConfirm && isViewingThisReadPage && s.orcaNeedsYouTitle == nil {
                     // 关闭手动确认模式且正停在本页：不入待回复队列，但仍给响音 + 2.3s 无遮挡横向轻通知
                     latestFyiCompletion = s
                     latestFyiIsFocusedPage = true
@@ -2965,6 +3103,9 @@ final class NotchStore {
                 )
                 pendingReplies.removeAll { $0.sessionItemId == s.id }
                 pendingReplies.insert(banner, at: 0)
+                if s.orcaNeedsYouTitle == nil && s.state != .waitingApproval {
+                    recordCompletionToken("reply:\(banner.id)")
+                }
                 addedBannerCount += 1
             } else if isSubstantiveFyiReply(s) {
                 // Tier 2 纯交付完成：
@@ -2998,19 +3139,7 @@ final class NotchStore {
         }
 
         if addedBannerCount > 0 {
-            if pendingReplies.count > 10 {
-                if let locked = lockedSessionId,
-                   let lockedItem = pendingReplies.first(where: { $0.sessionItemId == locked }) {
-                    var trimmed = Array(pendingReplies.prefix(10))
-                    if !trimmed.contains(where: { $0.id == lockedItem.id }) {
-                        trimmed.removeLast()
-                        trimmed.append(lockedItem)
-                    }
-                    pendingReplies = trimmed
-                } else {
-                    pendingReplies = Array(pendingReplies.prefix(10))
-                }
-            }
+            trimPendingRepliesIfNeeded(protectingSessionId: lockedSessionId, using: latestSessions)
             // 仅在收起胶囊态才默认把顶部直回条设为紧凑折叠态；用户在主面板展开阅读时绝不把正在看的直回框原地折起来！
             if !isTypingReply && presentationMode.isCompactCapsule {
                 isReplyBannerCollapsed = true
@@ -3068,6 +3197,9 @@ final class NotchStore {
                 summary: summaryText.isEmpty ? (fyi.conciseSummaryLine ?? "任务已完成") : summaryText,
                 timestamp: Date()
             )
+            if let noticeId = completionNotice?.id {
+                recordCompletionToken("fyi:\(noticeId)")
+            }
             if !latestFyiIsFocusedPage {
                 preferCompletionBanner = true
                 preferContextBanner = false
@@ -3380,13 +3512,17 @@ final class NotchStore {
                     self.pendingForceNativeFresh = self.pendingForceNativeFresh || effectiveForceNative
                     return
                 }
-                if self.rawSessions != snap.sessions { self.rawSessions = snap.sessions }
+                if self.rawSessions != snap.sessions {
+                    self.rawSessions = snap.sessions
+                    self.completionEventRevision &+= 1
+                }
                 if self.localQuotas != snap.quotas { self.localQuotas = snap.quotas }
                 if self.todayTotalTokens != snap.todayTotalTokens { self.todayTotalTokens = snap.todayTotalTokens }
                 let projectedSessions = self.sessions
                 self.syncPendingReviews(in: projectedSessions)
                 self.checkContextEscalation(in: projectedSessions)
                 self.detectNewReplies(in: projectedSessions)
+                self.completionEventRevision &+= 1
                 if userInitiated {
                     self.showToast("已刷新 Orca 会话与三家额度", duration: 2.0)
                 }

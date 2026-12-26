@@ -35,14 +35,20 @@ enum PinePetAnchorKind: Hashable {
 @MainActor
 enum PinePetAnchors {
     private(set) static var points: [PinePetAnchorKind: CGPoint] = [:]
+    private(set) static var revision: Int = 0
 
     static func report(_ kind: PinePetAnchorKind, panelLocal p: CGPoint) {
         guard p.x.isFinite, p.y.isFinite else { return }
+        if let old = points[kind], abs(old.x - p.x) < 0.25, abs(old.y - p.y) < 0.25 {
+            return
+        }
         points[kind] = p
+        revision &+= 1
     }
 
     static func clear(_ kind: PinePetAnchorKind) {
-        points[kind] = nil
+        guard points.removeValue(forKey: kind) != nil else { return }
+        revision &+= 1
     }
 }
 
