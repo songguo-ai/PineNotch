@@ -59,6 +59,7 @@ enum PinePetAnchorMath {
     }
 
     /// 挂件引擎几何（像素格）：巡逻边界 / 落脚极限 / 铃铛与气泡落点全部由胶囊此刻的真实屏幕几何换算，
+    /// 巡逻边界与落脚极限严格避开左右底边大圆角，稳稳抓在平直段上，绝不悬在圆角外侧空气里。
     /// bell / bubble 为图标真实屏幕中心（nil = 此刻顶栏没有该图标，用兜底点但标记未锚定，不画波纹也不去拍）
     static func engineGeometry(base: PinePetGeometry, centerX: CGFloat, bodyWidth: CGFloat, bottomRadius: CGFloat,
                                frame: CGRect, px: CGFloat, bw: Int, bh: Int, edgeArt: Int,
@@ -68,13 +69,14 @@ enum PinePetAnchorMath {
         var G = base
         G.edge = Double(edgeArt)
         G.cx = Double(pnRound(Double((centerX - ox) / px)))
-        G.left = Double(((bodyLeft + 26 - ox) / px).rounded(.up))
-        G.right = Double(((bodyRight - 26 - ox) / px).rounded(.down))
+        let patrolInset = max(26, bottomRadius + 12)
+        G.left = Double(((bodyLeft + patrolInset - ox) / px).rounded(.up))
+        G.right = Double(((bodyRight - patrolInset - ox) / px).rounded(.down))
         G.halfW = Double(bodyWidth / 2 / px)
         G.bw = Double(bw)
         G.bh = Double(bh)
-        // 落脚极限：胶囊实体底边内收少许（避开底部圆角），冲去拍铃 / 摘果时可越过日常巡逻边界
-        let inset = max(8, bottomRadius * 0.6)
+        // 落脚极限：严格避开底部左右圆角弧度，冲去拍铃 / 摘果时可越过日常巡逻边界但不出平直段
+        let inset = max(8, bottomRadius + 2)
         G.reachL = Double(((bodyLeft + inset - ox) / px).rounded(.up))
         G.reachR = Double(((bodyRight - inset - ox) / px).rounded(.down))
         let b = bell ?? fallback, u = bubble ?? fallback
@@ -98,6 +100,139 @@ enum PinePetAnchorMath {
             return ([.demoBell, .whisperBell], [.demoBubble, .whisperBubble])
         }
         return ([.demoBell, .bell], [.demoBubble, .bubble, .check])
+    }
+
+    struct ResolvedCapsuleEdge: Equatable {
+        var centerX: CGFloat
+        var bottomY: CGFloat
+        var bodyWidth: CGFloat
+        var bottomRadius: CGFloat
+    }
+
+    /// 单一几何真源解析：优先采用 NotchView 真实渲染的 LiquidNotchShape 本体矩形（忽略透明 NSPanel 预留高度），
+    /// 彻底消除“NSPanel 预留 560pt 但黑色卡片仅 310pt 导致松鼠悬空 250pt”的结构性脱节。
+    static func resolvedCapsuleEdge(
+        panelFrame: CGRect,
+        shell: PinePetShellRect?,
+        expectedIsOpen: Bool,
+        expectedIsWhisper: Bool,
+        fallbackCenterX: CGFloat,
+        fallbackTopY: CGFloat,
+        fallbackBodyWidth: CGFloat,
+        fallbackHeight: CGFloat,
+        fallbackBottomRadius: CGFloat
+    ) -> ResolvedCapsuleEdge {
+        if panelFrame.width > 1,
+           panelFrame.maxY.isFinite,
+           let shell,
+           shell.isOpen == expectedIsOpen,
+           shell.isWhisper == expectedIsWhisper,
+           shell.localRect.width > 20,
+           shell.localRect.height > 10,
+           shell.localRect.maxY.isFinite {
+            return ResolvedCapsuleEdge(
+                centerX: panelFrame.minX + shell.localRect.midX,
+                bottomY: panelFrame.maxY - shell.localRect.maxY,
+                bodyWidth: max(40, shell.localRect.width - shell.shoulder * 2),
+                bottomRadius: shell.bottomRadius
+            )
+        }
+        return ResolvedCapsuleEdge(
+            centerX: fallbackCenterX,
+            bottomY: fallbackTopY - fallbackHeight,
+            bodyWidth: max(40, fallbackBodyWidth),
+            bottomRadius: fallbackBottomRadius
+        )
+    }
+}
+
+/// 展开 ↔ 收起 / 大幅高度突变时的零悬空过渡淡隐状态机（纯逻辑，可单测）：
+/// - 高度剧烈切换瞬间 60ms 平滑淡出至 0，彻底杜绝松鼠与松果在黑底缩放途中悬空漂移；
+/// - 隐藏态下静默贴齐最新真实黑色底边，待黑壳落定后 120ms 柔和淡入；
+/// - 硬上限 maxHiddenDuration = 0.55s，任何连切场景绝不卡隐。
+struct PinePetTransitionFade: Equatable {
+    enum Phase: Equatable {
+        case visible
+        case fadingOut
+        case hidden
+        case fadingIn
+    }
+
+    var fadeOutDuration: Double = 0.06
+    var fadeInDuration: Double = 0.12
+    var maxHiddenDuration: Double = 0.55
+
+    private(set) var phase: Phase = .visible
+    private(set) var alpha: Double = 1.0
+    private(set) var startedAt: Double = 0
+    private(set) var revealAt: Double = 0
+    private(set) var fadeInStartedAt: Double = 0
+
+    var isTransitioning: Bool { phase != .visible }
+    var isHiddenOrFadingOut: Bool { phase == .fadingOut || phase == .hidden }
+
+    mutating func begin(now: Double, settleDelay: Double) {
+        let clamped = max(0.12, min(0.42, settleDelay))
+        if phase == .visible || phase == .fadingIn {
+            startedAt = now
+            phase = .fadingOut
+            revealAt = now + clamped
+        } else {
+            // 过渡中途若真实测量高度修正（如 520 → 310），微调显出时机但不超过硬上限
+            revealAt = min(startedAt + maxHiddenDuration, max(revealAt, now + min(0.16, clamped)))
+        }
+    }
+
+    mutating func reset() {
+        phase = .visible
+        alpha = 1.0
+        startedAt = 0
+        revealAt = 0
+        fadeInStartedAt = 0
+    }
+
+    /// 推进一帧；返回 true 表示本帧刚从 hidden 切入 fadingIn（调用方须立刻 snap 到精确底边并刷新布局）
+    @discardableResult
+    mutating func step(now: Double) -> Bool {
+        switch phase {
+        case .visible:
+            alpha = 1.0
+            return false
+        case .fadingOut:
+            let elapsed = max(0, now - startedAt)
+            if elapsed >= fadeOutDuration {
+                alpha = 0.0
+                phase = .hidden
+            } else {
+                alpha = max(0.0, 1.0 - elapsed / fadeOutDuration)
+            }
+            if now >= revealAt || now - startedAt >= maxHiddenDuration {
+                phase = .fadingIn
+                fadeInStartedAt = now
+                alpha = 0.0
+                return true
+            }
+            return false
+        case .hidden:
+            alpha = 0.0
+            if now >= revealAt || now - startedAt >= maxHiddenDuration {
+                phase = .fadingIn
+                fadeInStartedAt = now
+                return true
+            }
+            return false
+        case .fadingIn:
+            let elapsed = max(0, now - fadeInStartedAt)
+            if elapsed >= fadeInDuration {
+                alpha = 1.0
+                phase = .visible
+            } else {
+                let t = elapsed / fadeInDuration
+                let inv = 1.0 - t
+                alpha = 1.0 - inv * inv * inv
+            }
+            return false
+        }
     }
 }
 
@@ -131,7 +266,8 @@ enum PinePetOverlayLayout {
             ox = min(max(ox, screen.minX), screen.maxX - winW)
         }
         let top = b + CGFloat(edgeArt) * px
-        let oy = ((top - winH) * bs).rounded() / bs
+        // 向上取整至像素网格（最多上移 0.5px 贴入黑边，绝不下移产生亚像素白缝，彻底告别 1px 黑色接缝线）
+        let oy = ((top - winH) * bs).rounded(.up) / bs
         return Result(frame: CGRect(x: ox, y: oy, width: winW, height: winH), bw: bw, bh: bh, bottom: b)
     }
 }

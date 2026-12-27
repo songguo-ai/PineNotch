@@ -155,15 +155,12 @@ final class PinePetRenderer {
         canvas.resize(width: width, height: height)
     }
 
-    /// seam：黑边正上方 1 格纯黑接缝（与胶囊同色，防止亚像素缝隙露底）
-    func render(_ e: PinePetEngine, seam: (Int, Int)? = nil) {
+    /// 纯透明画布绘制松鼠、松果与特效（不画任何贯穿全宽的黑色接缝横线，杜绝浅色背景或切换期穿帮黑杠）
+    func render(_ e: PinePetEngine) {
         let b = canvas
         b.clipMinY = Int.min
         b.clear()
         let edge = pnRound(e.G.edge)
-        if let seam, seam.1 > seam.0 {
-            b.fill(seam.0, edge - 1, seam.1 - seam.0, 1, rgb: 0x000000)
-        }
         drawCone(e)
         drawGift(e)
         composeSquirrel(e, e.pose)

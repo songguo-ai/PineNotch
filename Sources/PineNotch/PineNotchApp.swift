@@ -49,6 +49,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.store.triggerDevCelebrateFlowDemo()
                 }
             }
+            if env["PINENOTCH_DEV_EXPAND_DEMO"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                    guard let self else { return }
+                    self.store.selectedTab = .shelf
+                    self.notchController?.toggleExpanded()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.6) { [weak self] in
+                    self?.store.selectedTab = .sessions
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6.2) { [weak self] in
+                    self?.notchController?.toggleExpanded()
+                }
+            }
         }
     }
 

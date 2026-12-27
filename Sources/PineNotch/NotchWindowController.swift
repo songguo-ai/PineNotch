@@ -489,21 +489,26 @@ final class NotchWindowController: NSObject {
     private func syncBannerHeight(_ measured: CGFloat) {
         guard let panel, case .banner(let currentH) = store.presentationMode else { return }
         let clamped = max(112, min(468, ceil(measured) + 4))
-        guard abs(clamped - currentH) >= 2 else { return }
+        let panelMismatch = abs(panel.frame.height - clamped) >= 2
+        guard abs(clamped - currentH) >= 2 || panelMismatch else { return }
         shrinkFrameWorkItem?.cancel()
         shrinkFrameWorkItem = nil
 
-            if clamped > currentH {
-                if panel.frame.height < clamped {
-                    panel.setFrame(bannerFrame(for: currentScreen, height: clamped), display: true)
-                }
+        if clamped > currentH {
+            if panel.frame.height < clamped {
+                panel.setFrame(bannerFrame(for: currentScreen, height: clamped), display: true)
+            }
+            withAnimation(NotchMotion.resizeShell) {
+                store.presentationMode = .banner(clamped)
+            }
+            petController?.notifyCapsuleChanged()
+        } else {
+            if abs(clamped - currentH) >= 2 {
                 withAnimation(NotchMotion.resizeShell) {
                     store.presentationMode = .banner(clamped)
                 }
-            } else {
-                withAnimation(NotchMotion.resizeShell) {
-                    store.presentationMode = .banner(clamped)
-                }
+                petController?.notifyCapsuleChanged()
+            }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let panel = self.panel,
                       case .banner(let latestH) = self.store.presentationMode else { return }
@@ -521,7 +526,8 @@ final class NotchWindowController: NSObject {
         let effectiveMinH: CGFloat = geometry.expandedMinHeight
         let clamped = max(effectiveMinH, min(geometry.expandedMaxHeight, ceil(measured) + 4))
         let currentH = store.expandedHeight
-        guard abs(clamped - currentH) >= 2 else { return }
+        let panelMismatch = abs(panel.frame.height - clamped) >= 2
+        guard abs(clamped - currentH) >= 2 || panelMismatch else { return }
         shrinkFrameWorkItem?.cancel()
         shrinkFrameWorkItem = nil
 
@@ -532,9 +538,13 @@ final class NotchWindowController: NSObject {
             withAnimation(NotchMotion.resizeShell) {
                 store.expandedHeight = clamped
             }
+            petController?.notifyCapsuleChanged()
         } else {
-            withAnimation(NotchMotion.resizeShell) {
-                store.expandedHeight = clamped
+            if abs(clamped - currentH) >= 2 {
+                withAnimation(NotchMotion.resizeShell) {
+                    store.expandedHeight = clamped
+                }
+                petController?.notifyCapsuleChanged()
             }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let panel = self.panel, self.store.presentationMode == .expanded else { return }
@@ -734,6 +744,7 @@ final class NotchWindowController: NSObject {
         withAnimation(NotchMotion.collapseShell) {
             store.setPresentationMode(.collapsed)
         }
+        petController?.notifyCapsuleChanged()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let panel = self.panel,
                   self.transitionToken == token,
@@ -790,6 +801,7 @@ final class NotchWindowController: NSObject {
                     withAnimation(NotchMotion.expandShell) {
                         self.store.setPresentationMode(.banner(clampedH))
                     }
+                    self.petController?.notifyCapsuleChanged()
                 }
             } else {
                 if panel.frame.height < clampedH {
@@ -991,6 +1003,7 @@ final class NotchWindowController: NSObject {
                 withAnimation(NotchMotion.expandShell) {
                     self.store.setPresentationMode(.expanded)
                 }
+                self.petController?.notifyCapsuleChanged()
             }
         } else {
             if panel.frame.height < initialH {
@@ -1048,6 +1061,7 @@ final class NotchWindowController: NSObject {
         withAnimation(NotchMotion.collapseShell) {
             store.setPresentationMode(.collapsed)
         }
+        petController?.notifyCapsuleChanged()
 
         let work = DispatchWorkItem { [weak self] in
             guard let self, let panel = self.panel else { return }
@@ -1130,18 +1144,26 @@ final class NotchWindowController: NSObject {
             ? geometry.physicalNotchWidth / 2 + geometry.collapsedEarWidth / 2
             : geometry.collapsedBodyWidth / 2 - 24
         let maxWidth = max(geometry.expandedWindowWidth, geometry.whisperWindowWidth, geometry.collapsedWindowWidth)
-        // 展开态以「目标高度」与「面板窗口真实底边」中更低者为准：动画途中或高度未同步时，挂件也只会贴在面板外沿下方，绝不盖住卡片文字
-        var bottom = top - height
-        if isOpen && panel.isVisible && panel.frame.minY.isFinite && panel.frame.width > 1 {
-            bottom = min(bottom, panel.frame.minY)
-        }
+        // 单一几何真源：直接使用 NotchView 真实黑色 LiquidNotchShape 本体上报的渲染底边与宽度，
+        // 绝不再拿预留 560pt 的透明 NSPanel 外框 minY 当底边，彻底根治展开态悬空 150pt 脱节！
+        let edge = PinePetAnchorMath.resolvedCapsuleEdge(
+            panelFrame: panel.frame,
+            shell: PinePetAnchors.shell,
+            expectedIsOpen: isOpen,
+            expectedIsWhisper: isWhisper,
+            fallbackCenterX: cx,
+            fallbackTopY: top,
+            fallbackBodyWidth: max(40, windowWidth - shoulder * 2),
+            fallbackHeight: height,
+            fallbackBottomRadius: radius
+        )
         return PinePetCapsule(
             screenFrame: screen.frame,
-            centerX: cx,
+            centerX: edge.centerX,
             topY: top,
-            bottomY: bottom,
-            bodyWidth: max(40, windowWidth - shoulder * 2),
-            bottomRadius: radius,
+            bottomY: edge.bottomY,
+            bodyWidth: edge.bodyWidth,
+            bottomRadius: edge.bottomRadius,
             maxWindowWidth: maxWidth,
             collapsedWindowWidth: geometry.collapsedWindowWidth,
             collapsedHeight: geometry.collapsedHeight,

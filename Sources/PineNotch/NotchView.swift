@@ -435,6 +435,12 @@ struct NotchView: View {
             // 单一持久化纯黑液态外壳 + 单一开口发丝描边层：顶部 y=0 永远 0 像素描边，0 外发光、绝不出现双层嵌套轮廓
             shape
                 .fill(Color.black)
+                .pinePetShell(
+                    shoulder: morphShoulder,
+                    bottomRadius: morphBottomRadius,
+                    isOpen: !resolved.slot.isCompactCapsule,
+                    isWhisper: resolved.slot.isWhisper
+                )
                 .overlay(
                     openArc
                         .stroke(

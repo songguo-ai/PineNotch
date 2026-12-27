@@ -791,6 +791,124 @@ struct PinePetSpringLayoutTests {
                                               px: 1.15, backingScale: 1, edgeArt: 34, belowArt: 84, sideMarginPt: 44)
         #expect(L3.frame.minX.isFinite && L3.frame.minY.isFinite)
     }
+
+    @Test("真实黑壳底边真源：NSPanel 预留 560pt 但真实黑色外壳仅 310pt 时，挂件紧贴 310pt 底边绝不悬空")
+    func realShellBottomIgnoresOversizedTransparentPanel() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        // NSPanel 预留了 560pt 高度（minY = 422, maxY = 982）
+        let oversizedPanel = CGRect(x: 452, y: screen.maxY - 560, width: 608, height: 560)
+        // NotchView 真实渲染的黑色 LiquidNotchShape 高度仅 310pt
+        let realShell = PinePetShellRect(
+            localRect: CGRect(x: 0, y: 0, width: 608, height: 310),
+            shoulder: 10,
+            bottomRadius: 22,
+            isOpen: true,
+            isWhisper: false
+        )
+
+        let edge = PinePetAnchorMath.resolvedCapsuleEdge(
+            panelFrame: oversizedPanel,
+            shell: realShell,
+            expectedIsOpen: true,
+            expectedIsWhisper: false,
+            fallbackCenterX: 756,
+            fallbackTopY: screen.maxY,
+            fallbackBodyWidth: 588,
+            fallbackHeight: 560,
+            fallbackBottomRadius: 22
+        )
+
+        // 必须精确贴在 982 - 310 = 672pt，绝不能掉到 982 - 560 = 422pt！
+        #expect(abs(edge.bottomY - (screen.maxY - 310)) < 0.01)
+        #expect(abs(edge.bodyWidth - 588) < 0.01)
+        #expect(abs(edge.centerX - 756) < 0.01)
+        #expect(edge.bottomRadius == 22)
+
+        // 同时校验展开态巡逻边界避开 22pt 左右底边大圆角，稳抓平直段
+        let layout = PinePetOverlayLayout.compute(
+            centerX: edge.centerX, bottom: edge.bottomY, maxWindowWidth: 608,
+            screen: screen, px: 1.15, backingScale: 2, edgeArt: 34, belowArt: 84, sideMarginPt: 44
+        )
+        let G = PinePetAnchorMath.engineGeometry(
+            base: PinePetGeometry(), centerX: edge.centerX, bodyWidth: edge.bodyWidth, bottomRadius: edge.bottomRadius,
+            frame: layout.frame, px: 1.15, bw: layout.bw, bh: layout.bh, edgeArt: 34,
+            bell: nil, bubble: nil, fallback: CGPoint(x: edge.centerX + 100, y: screen.maxY - 16)
+        )
+        let leftScreenX = PinePetAnchorMath.screenX(canvasX: G.left, ox: layout.frame.minX, px: 1.15)
+        let rightScreenX = PinePetAnchorMath.screenX(canvasX: G.right, ox: layout.frame.minX, px: 1.15)
+        let flatLeft = edge.centerX - edge.bodyWidth / 2 + edge.bottomRadius
+        let flatRight = edge.centerX + edge.bodyWidth / 2 - edge.bottomRadius
+        #expect(leftScreenX >= flatLeft, "左巡逻边界 \(leftScreenX) 必须位于左圆角平直段内（>= \(flatLeft)）")
+        #expect(rightScreenX <= flatRight, "右巡逻边界 \(rightScreenX) 必须位于右圆角平直段内（<= \(flatRight)）")
+    }
+
+    @Test("彻底移除 1px 贯穿黑线：渲染浮层在 edge 上方不含任何独立黑色横线像素")
+    @MainActor
+    func rendererNeverDrawsFullWidthBlackSeamLine() {
+        let h = PetHarness()
+        let renderer = PinePetRenderer(width: 300, height: 108)
+        renderer.render(h.e)
+        let edge = pnRound(h.e.G.edge)
+        let w = renderer.canvas.width
+        // 检查 edge - 1 整行及上方区域：不再有 0xFF000000 贯穿接缝横线
+        var opaqueAboveEdge = 0
+        for y in 0..<edge {
+            for x in 0..<w {
+                let px = renderer.canvas.pixels[y * w + x]
+                if (px >> 24) != 0 {
+                    opaqueAboveEdge += 1
+                }
+            }
+        }
+        #expect(opaqueAboveEdge == 0, "黑边上方（y < \(edge)）不应绘制任何接缝黑线，实测非透明像素数 \(opaqueAboveEdge)")
+    }
+
+    @Test("展开 ↔ 收起过渡淡隐状态机：60ms 淡出隐藏、仅在落定后贴边淡入、高频连切永不卡隐")
+    func transitionFadePreventsMidAirFloatAndNeverSticksHidden() {
+        var f = PinePetTransitionFade()
+        #expect(f.phase == .visible && f.alpha == 1.0)
+
+        // 触发打开：60ms 内淡出到 0，期间不发出 snap
+        f.begin(now: 1.0, settleDelay: 0.34)
+        #expect(f.phase == .fadingOut)
+        let s1 = f.step(now: 1.03)
+        #expect(!s1)
+        #expect(f.alpha > 0.0 && f.alpha < 1.0)
+        let s2 = f.step(now: 1.07)
+        #expect(!s2)
+        #expect(f.phase == .hidden && f.alpha == 0.0)
+
+        // 隐藏中途发生高度测高修正（如 520 -> 310）：略顺延但不超过 maxHiddenDuration
+        f.begin(now: 1.25, settleDelay: 0.14)
+        #expect(f.phase == .hidden && f.alpha == 0.0)
+        let s3 = f.step(now: 1.35)
+        #expect(!s3)
+        #expect(f.alpha == 0.0)
+
+        // 到点揭示：本帧返回 true 通知立刻 snap 贴边，随后 120ms 柔和淡入回 1.0
+        let s4 = f.step(now: 1.40)
+        #expect(s4)
+        #expect(f.phase == .fadingIn && f.alpha == 0.0)
+        let s5 = f.step(now: 1.46)
+        #expect(!s5)
+        #expect(f.alpha > 0.0 && f.alpha < 1.0)
+        let s6 = f.step(now: 1.55)
+        #expect(!s6)
+        #expect(f.phase == .visible && f.alpha == 1.0)
+
+        // 极限连切风暴：持续触发 begin，也必须在 maxHiddenDuration 硬上限后恢复可见
+        var storm = PinePetTransitionFade()
+        var t = 10.0
+        storm.begin(now: t, settleDelay: 0.34)
+        var revealed = false
+        for _ in 0..<40 {
+            t += 0.02
+            if t < 10.50 { storm.begin(now: t, settleDelay: 0.24) }
+            if storm.step(now: t) { revealed = true }
+        }
+        #expect(revealed, "高频连切也必须在硬上限内揭示，绝不卡隐")
+        #expect(storm.phase == .visible && storm.alpha == 1.0)
+    }
 }
 
 @Suite("PinePet P1 互动修复")

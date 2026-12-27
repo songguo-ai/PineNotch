@@ -95,10 +95,11 @@ final class PinePetController {
     private var lastPointerAt: Double = 0
     private var dragStartedAt: Double = 0
 
-    // 胶囊底边平滑跟随（与外壳弹簧同节奏）
+    // 胶囊底边平滑跟随（与外壳弹簧同节奏）与大幅切换零悬空淡隐状态机
     private var springBottom: PinePetCritSpring?
     private var springWidth: PinePetCritSpring?
     private var settleDeadline: Double = 0
+    private var transitionFade = PinePetTransitionFade()
     private var lastCapsule: PinePetCapsule?
     private var frameArt = (ox: CGFloat(0), oy: CGFloat(0), w: CGFloat(0), h: CGFloat(0), px: CGFloat(1.15))
 
@@ -394,9 +395,9 @@ final class PinePetController {
         wake()
     }
 
-    /// 真·点击穿透：默认 100% 穿透；仅「完整互动」且光标正压在松鼠 / 松果上（或拖拽中）才短暂拦截
+    /// 真·点击穿透：默认 100% 穿透；仅「完整互动」且光标正压在松鼠 / 松果上（或拖拽中）才短暂拦截；切换淡隐期恒穿透
     private func updateInterception(at p: NSPoint) {
-        guard running, interactive, let window, window.isVisible else {
+        guard running, interactive, !transitionFade.isTransitioning, let window, window.isVisible else {
             setIgnoring(true)
             return
         }
@@ -515,6 +516,13 @@ final class PinePetController {
         if running && link != nil { setRate(tier: 2) }
     }
 
+    /// 面板展开 / 收起 / 高度变化时由 NotchWindowController 0ms 主动通知，消除低帧率待机档（12fps）最多 83ms 的淡出响应滞后
+    func notifyCapsuleChanged() {
+        guard running, !sleeping else { return }
+        wake()
+        tick()
+    }
+
     private func tick() {
         guard running else { return }
         let t = CACurrentMediaTime()
@@ -530,11 +538,13 @@ final class PinePetController {
             hiddenPaused = false
             link?.isPaused = false
         }
-        handleCapsuleTransitions(capsule)
-        let springMoving = advanceSmoothing(capsule, dt: rawDt, now: now)
-        if springMoving || capsule != lastLayoutCapsule || PinePetAnchors.revision != lastAnchorRevision {
-            layoutWindow(force: false)
+        handleCapsuleTransitions(capsule, now: now)
+        let justRevealing = transitionFade.step(now: now)
+        let springMoving = advanceSmoothing(capsule, dt: rawDt, now: now, snapNow: justRevealing)
+        if justRevealing || springMoving || capsule != lastLayoutCapsule || PinePetAnchors.revision != lastAnchorRevision {
+            layoutWindow(force: justRevealing)
         }
+        applyTransitionAlpha()
         engine.panelOpen = capsule.isOpen
         advancePendingDemo(capsule, now: now)
         finishDemoIconIfNeeded(now: now)
@@ -557,14 +567,23 @@ final class PinePetController {
         renderIfNeeded(capsule)
 
         var tier = engine.frameTier
-        if pendingDemo != nil || now - lastPointerAt < 0.8 { tier = 2 }
+        if pendingDemo != nil || transitionFade.isTransitioning || now - lastPointerAt < 0.8 { tier = 2 }
         if springMoving { tier = max(tier, 1) }
         setRate(tier: tier)
+    }
+
+    private func applyTransitionAlpha() {
+        guard let window else { return }
+        let target = CGFloat(transitionFade.alpha)
+        if abs(window.alphaValue - target) > 0.005 {
+            window.alphaValue = target
+        }
     }
 
     /// 面板不可见：暂停帧回调、全穿透并隐藏；恢复只由协调器事件触发（零轮询）
     private func enterHiddenState() {
         engine.interrupt()
+        transitionFade.reset()
         setIgnoring(true)
         if window?.isVisible == true { window?.orderOut(nil) }
         lastSignature = nil
@@ -574,34 +593,51 @@ final class PinePetController {
         }
     }
 
-    /// 展开 / 收起 / 轻通知 / 换屏：统一走防呆清理
-    private func handleCapsuleTransitions(_ c: PinePetCapsule) {
+    /// 展开 / 收起 / 轻通知 / 换屏：统一走防呆清理与零悬空淡隐切换
+    private func handleCapsuleTransitions(_ c: PinePetCapsule, now: Double) {
         defer { lastCapsule = c }
         guard let last = lastCapsule else { return }
         if last.screenFrame != c.screenFrame || abs(last.centerX - c.centerX) > 1 {
             engine.interrupt()
+            transitionFade.reset()
             resetSprings()
             engine.clampIntoRange()
             return
         }
+        let bottomJump = abs(last.bottomY - c.bottomY)
         if last.isOpen != c.isOpen {
             // 展开 / 收起：试演只在「收起演示」流程中保留，其余一律收尾
             if pendingDemo == nil { cancelDemoFlow() }
             engine.interrupt()
             if [.hide, .slip].contains(engine.M.name) { engine.hardSettle() }
-            // 高度突变：清零弹簧速度，0.6 秒内必定贴齐
+            // 剧烈高度切换瞬间先 60ms 淡出，等黑色卡片真实布局落定再零滞后贴边淡入，杜绝半空漂移穿帮
+            transitionFade.begin(now: now, settleDelay: c.isOpen ? 0.34 : 0.24)
+            setIgnoring(true)
             springBottom?.velocity = 0
             springWidth?.velocity = 0
-            settleDeadline = ProcessInfo.processInfo.systemUptime + 0.6
+            settleDeadline = now + 0.6
+            wake()
+        } else if bottomJump > 40 {
+            // 展开态内切标签（如 会话 ↔ 暂存 ↔ 设置）导致大幅高度变化：同样无缝淡隐贴位零悬空
+            engine.interrupt()
+            transitionFade.begin(now: now, settleDelay: 0.24)
+            setIgnoring(true)
+            springBottom?.velocity = 0
+            settleDeadline = now + 0.5
+            wake()
+        } else if transitionFade.phase == .hidden && bottomJump > 2 {
+            // 展开初期测高修正（如预估 520 → 实测 310）：在隐藏期内吸收新底边，首次显出即 0pt 精准贴边
+            transitionFade.begin(now: now, settleDelay: 0.14)
         } else if last.isWhisper != c.isWhisper {
             engine.interrupt()
-            settleDeadline = ProcessInfo.processInfo.systemUptime + 0.6
+            settleDeadline = now + 0.6
         }
     }
 
-    /// 胶囊底边 / 宽度跟随：精确闭式临界阻尼弹簧，任何帧率都不发散；异常值或超时立即贴齐
+    /// 胶囊底边 / 宽度跟随：精确闭式临界阻尼弹簧，任何帧率都不发散；
+    /// 过渡淡隐期不把可见松鼠拖进半空，进入 hidden / 显出当帧直接精准贴齐真实黑壳底边
     @discardableResult
-    private func advanceSmoothing(_ c: PinePetCapsule, dt: Double, now: Double) -> Bool {
+    private func advanceSmoothing(_ c: PinePetCapsule, dt: Double, now: Double, snapNow: Bool = false) -> Bool {
         let belowPt = CGFloat(Self.belowArt) * pixelScale
         let targetBottom = Double(PinePetOverlayLayout.clampBottom(c.bottomY, screen: c.screenFrame, belowPt: belowPt))
         let targetWidth = Double(c.bodyWidth)
@@ -610,14 +646,21 @@ final class PinePetController {
             springWidth = PinePetCritSpring(value: targetWidth)
             return false
         }
-        // 长时间未刷新（休眠 / 隐藏后恢复）直接贴齐，不做追赶动画
-        if dt > 0.5 || !dt.isFinite {
+        // 正在 60ms 淡出中：原地保持旧底边淡出，避免松鼠在淡出前 1 帧就瞬移进半空
+        if transitionFade.phase == .fadingOut {
+            return false
+        }
+        // 已完全隐藏或刚要淡入，或长时间未刷新：直接精准贴齐目标底边与宽度
+        if snapNow || transitionFade.phase == .hidden || dt > 0.5 || !dt.isFinite {
             b.snap(to: targetBottom)
             w.snap(to: targetWidth)
-        } else {
-            b.step(to: targetBottom, dt: dt)
-            w.step(to: targetWidth, dt: dt)
+            settleDeadline = 0
+            springBottom = b
+            springWidth = w
+            return false
         }
+        b.step(to: targetBottom, dt: dt)
+        w.step(to: targetWidth, dt: dt)
         let screen = c.screenFrame
         let outOfScreen = !b.value.isFinite || b.value > Double(screen.maxY) + 1 || b.value < Double(screen.minY) - 1
         if outOfScreen || (settleDeadline > 0 && now > settleDeadline) {
@@ -659,7 +702,6 @@ final class PinePetController {
         if !window.isVisible { window.orderFrontRegardless() }
 
         // 引擎几何：统一走纯函数（单测同源校验 353 / 465 / 608pt 各宽度下图标对位）
-        let bodyLeft = c.centerX - width / 2, bodyRight = c.centerX + width / 2
         // 只认当前真实可见图标的锚点（面板内容坐标 → 屏幕），与胶囊宽度 / 过渡无关；
         // 横幅 / 卡片展开时顶栏没有橙铃，绝不沿用过期坐标或兜底位置对着空气拍
         func anchor(_ kinds: [PinePetAnchorKind]) -> CGPoint? {
@@ -682,13 +724,9 @@ final class PinePetController {
         let rangeChanged = G.left != engine.G.left || G.right != engine.G.right
         engine.G = G
         if rangeChanged { engine.clampIntoRange() }
-        seam = (Int((Double((bodyLeft + c.bottomRadius - ox) / px)).rounded(.up)),
-                Int((Double((bodyRight - c.bottomRadius - ox) / px)).rounded(.down)))
         lastLayoutCapsule = c
         lastAnchorRevision = PinePetAnchors.revision
     }
-
-    private var seam: (Int, Int)?
 
     // MARK: 业务联动
 
@@ -754,14 +792,13 @@ final class PinePetController {
         h.combine(e.cone.mode.rawValue); h.combine(pnRound(e.cone.x)); h.combine(pnRound(e.cone.y)); h.combine(pnRound(e.cone.ang / PinePetEngine.angQuant))
         h.combine(e.gift.on); h.combine(e.gift.held); h.combine(e.gift.bites); h.combine(Int(e.gift.slide * 40))
         h.combine(e.G.cx); h.combine(e.G.edge); h.combine(renderer.canvas.width); h.combine(renderer.canvas.height)
-        h.combine(seam?.0 ?? 0); h.combine(seam?.1 ?? 0)
         if P.dangle || e.gift.on { h.combine(Int(e.now * 30)) }
         if let cur = e.demoCursor { h.combine(pnRound(cur.x)); h.combine(pnRound(cur.y)); h.combine(Int(cur.alpha * 20)) }
         h.combine(e.fx.isEmpty ? 0 : Int(e.now * 1000))
         let sig = h.finalize()
         if sig == lastSignature { return }
         lastSignature = sig
-        renderer.render(engine, seam: seam)
+        renderer.render(engine)
         view?.show(makeImage())
     }
 
