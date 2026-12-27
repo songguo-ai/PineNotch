@@ -7,15 +7,55 @@ struct UpdateCheckerTests {
 
     // MARK: - Helpers
 
-    private func makeIsolatedDefaults() throws -> (UserDefaults, String) {
-        let suite = "pinenotch.update.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        return (defaults, suite)
+    private var repoSlug: String { GitHubReleaseParser.repoSlug }
+
+    private func releaseURL(tag: String) -> String {
+        "https://github.com/\(repoSlug)/releases/tag/\(tag)"
+    }
+
+    private final class InMemoryUpdateStorage: UpdatePreferencesStorage, @unchecked Sendable {
+        private let lock = NSLock()
+        private var store: [String: Any] = [:]
+
+        func double(forKey key: String) -> Double {
+            lock.lock(); defer { lock.unlock() }
+            return store[key] as? Double ?? 0
+        }
+
+        func string(forKey key: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            return store[key] as? String
+        }
+
+        func data(forKey key: String) -> Data? {
+            lock.lock(); defer { lock.unlock() }
+            return store[key] as? Data
+        }
+
+        func set(_ value: Double, forKey key: String) {
+            lock.lock(); defer { lock.unlock() }
+            store[key] = value
+        }
+
+        func set(_ value: String, forKey key: String) {
+            lock.lock(); defer { lock.unlock() }
+            store[key] = value
+        }
+
+        func set(_ value: Data, forKey key: String) {
+            lock.lock(); defer { lock.unlock() }
+            store[key] = value
+        }
+
+        func removeObject(forKey key: String) {
+            lock.lock(); defer { lock.unlock() }
+            store.removeValue(forKey: key)
+        }
     }
 
     private func makeReleaseJSON(
         tag: String,
-        htmlURL: String = "https://github.com/songguo-ai/PineNotch/releases/tag/v1.2.0",
+        htmlURL: String? = nil,
         name: String? = "PineNotch Release",
         body: String? = "## 更新内容\n- 新增 GitHub Releases 轻量版本检测\n- 优化设置页交互",
         draft: Bool = false,
@@ -23,7 +63,7 @@ struct UpdateCheckerTests {
     ) throws -> Data {
         var obj: [String: Any] = [
             "tag_name": tag,
-            "html_url": htmlURL,
+            "html_url": htmlURL ?? releaseURL(tag: tag),
             "draft": draft,
             "prerelease": prerelease,
         ]
@@ -55,9 +95,8 @@ struct UpdateCheckerTests {
         init(_ value: Bool) { self.value = value }
     }
 
-    private final class StringBox: @unchecked Sendable {
-        var value: String
-        init(_ value: String) { self.value = value }
+    private final class CounterBox: @unchecked Sendable {
+        var count: Int = 0
     }
 
     // MARK: - 1. SemVer 解析与数字比较
@@ -131,8 +170,9 @@ struct UpdateCheckerTests {
 
     // MARK: - 2. 当前版本号真源与 URL 安全白名单
 
-    @Test("AppVersionProvider 仅认 PineNotch 自身 Bundle 与 Info.plist 回退")
-    func appVersionProviderResolution() throws {
+    @Test("AppVersionProvider 仅认 PineNotch 自身 Bundle，未传覆盖值时准确绑定 Info.plist 真源")
+    @MainActor
+    func appVersionProviderResolutionAndBinding() throws {
         let ownDict: [String: Any] = [
             "CFBundleIdentifier": "ai.songguo.pinenotch",
             "CFBundleShortVersionString": "1.1.2",
@@ -156,13 +196,41 @@ struct UpdateCheckerTests {
 
         #expect(AppVersionProvider.resolve(infoDictionary: foreignDict, fallbackPlistURLs: [plistURL]) == "1.1.2")
         #expect(AppVersionProvider.currentVersion(override: "2.3.4") == "2.3.4")
+
+        // 未传覆盖值时：从仓库根目录 Info.plist 真源读回的版本号必须与 Info.plist 完全一致，绝不回落为 0.0.0
+        let repoInfoPlistURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Info.plist")
+        if FileManager.default.fileExists(atPath: repoInfoPlistURL.path) {
+            let data = try Data(contentsOf: repoInfoPlistURL)
+            let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            let expectedVersion = try #require(plist["CFBundleShortVersionString"] as? String)
+            let resolvedDefault = AppVersionProvider.currentVersion()
+            #expect(resolvedDefault == expectedVersion)
+            #expect(resolvedDefault != "0.0.0")
+        }
+
+        // UpdateChecker 初始化时仅解析并缓存一次版本号，后续多次读取不重复触发 provider
+        let storage = InMemoryUpdateStorage()
+        let counter = CounterBox()
+        let checker = UpdateChecker(
+            storage: storage,
+            currentVersionProvider: {
+                counter.count += 1
+                return "1.1.2"
+            },
+            autoCheckEnabled: { false }
+        )
+        #expect(checker.currentVersionString == "1.1.2")
+        #expect(checker.currentVersionDisplay == "v1.1.2")
+        #expect(checker.currentVersion == SemanticVersion(major: 1, minor: 1, patch: 2))
+        #expect(counter.count == 1)
     }
 
-    @Test("下载链接安全校验严格限定 https://github.com/songguo-ai/PineNotch/...")
+    @Test("下载链接安全校验严格限定 https://github.com/<repoSlug>/... 且不静默跳过样例")
     func releaseURLAllowlistValidation() throws {
         let validURLs = [
-            "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.3",
-            "https://GITHUB.COM/songguo-ai/pinenotch/releases/latest",
+            "https://github.com/\(repoSlug)/releases/tag/v1.1.3",
+            "https://GITHUB.COM/\(repoSlug.lowercased())/releases/latest",
         ]
         for raw in validURLs {
             let url = try #require(URL(string: raw))
@@ -170,20 +238,19 @@ struct UpdateCheckerTests {
         }
 
         let invalidURLs = [
-            "http://github.com/songguo-ai/PineNotch/releases/tag/v1.1.3",
-            "https://github.com.evil.com/songguo-ai/PineNotch/releases/tag/v1.1.3",
-            "https://github.com/songguo-ai/PineNotch-evil/releases/tag/v1.1.3",
+            "http://github.com/\(repoSlug)/releases/tag/v1.1.3",
+            "https://github.com.evil.com/\(repoSlug)/releases/tag/v1.1.3",
+            "https://github.com/\(repoSlug)-evil/releases/tag/v1.1.3",
             "https://github.com/other-org/PineNotch/releases/tag/v1.1.3",
-            "https://github.com/songguo-ai/PineNotch/../../other/repo/releases",
-            "https://github.com:8443/songguo-ai/PineNotch/releases/tag/v1.1.3",
-            "https://github.com/songguo-ai/PineNotch/",
+            "https://github.com/\(repoSlug)/../../other/repo/releases",
+            "https://github.com:8443/\(repoSlug)/releases/tag/v1.1.3",
+            "https://github.com/\(repoSlug)/",
             "file:///Applications/PineNotch.app",
             "javascript:alert(1)",
         ]
         for raw in invalidURLs {
-            if let url = URL(string: raw) {
-                #expect(!GitHubReleaseParser.isAllowedReleaseURL(url), "非法链接必须被拦截: \(raw)")
-            }
+            let url = try #require(URL(string: raw), "测试样例本身必须是可解析的 URL: \(raw)")
+            #expect(!GitHubReleaseParser.isAllowedReleaseURL(url), "非法链接必须被拦截: \(raw)")
         }
 
         // userinfo 伪装链接（使用 URLComponents 构造，避免触发邮箱正则误报）
@@ -191,7 +258,7 @@ struct UpdateCheckerTests {
         userInfoComp.scheme = "https"
         userInfoComp.user = "tester"
         userInfoComp.host = "github.com"
-        userInfoComp.path = "/songguo-ai/PineNotch/releases/tag/v1.1.3"
+        userInfoComp.path = "/\(repoSlug)/releases/tag/v1.1.3"
         let userInfoURL = try #require(userInfoComp.url)
         #expect(!GitHubReleaseParser.isAllowedReleaseURL(userInfoURL))
     }
@@ -209,7 +276,7 @@ struct UpdateCheckerTests {
         }
         #expect(info.version == SemanticVersion(major: 1, minor: 2, patch: 0))
         #expect(info.displayTag == "v1.2.0")
-        #expect(info.htmlURL.absoluteString == "https://github.com/songguo-ai/PineNotch/releases/tag/v1.2.0")
+        #expect(info.htmlURL.absoluteString == releaseURL(tag: "v1.2.0"))
         #expect(info.notesSummary?.contains("新增 GitHub Releases 轻量版本检测") == true)
 
         // draft == true 跳过
@@ -237,31 +304,26 @@ struct UpdateCheckerTests {
         }
     }
 
-    // MARK: - 4. 状态机、ETag/304、限流与错误降级
+    // MARK: - 4. 状态机、ETag/304、ETag 清理与错误降级
 
     @MainActor
     @Test("正常发现新版、同版、旧版以及请求头与 ETag/304 复用")
     func checkForUpdatesHappyPathsAndETag304() async throws {
-        let (defaults, suite) = try makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = InMemoryUpdateStorage()
 
         let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
-        let versionBox = StringBox("1.1.2")
         let recorder = RequestRecorder()
 
         let checker = UpdateChecker(
-            defaults: defaults,
-            currentVersionProvider: { versionBox.value },
+            storage: storage,
+            currentVersionProvider: { "1.1.2" },
             now: { clock.current },
             fetch: { try recorder.handle($0) },
             autoCheckEnabled: { true }
         )
 
         // 1) 200 OK 返回新版本 v1.1.3，附带 ETag
-        let newData = try makeReleaseJSON(
-            tag: "v1.1.3",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.3"
-        )
+        let newData = try makeReleaseJSON(tag: "v1.1.3")
         recorder.nextHandler = { _ in
             UpdateHTTPResponse(statusCode: 200, data: newData, etag: "\"etag-113\"")
         }
@@ -291,34 +353,66 @@ struct UpdateCheckerTests {
         #expect(rel2.displayTag == "v1.1.3")
         #expect(recorder.requests[1].value(forHTTPHeaderField: "If-None-Match") == "\"etag-113\"")
 
-        // 3) 模拟用户升级到 v1.1.3 后再收到 304：应转为已是最新版本
-        versionBox.value = "1.1.3"
-        let r3 = await checker.checkForUpdates(manual: true)
+        // 3) 模拟用户升级到 v1.1.3 重启后再收到 304：应转为已是最新版本
+        let upgradedChecker = UpdateChecker(
+            storage: storage,
+            currentVersionProvider: { "1.1.3" },
+            now: { clock.current },
+            fetch: { try recorder.handle($0) },
+            autoCheckEnabled: { true }
+        )
+        let r3 = await upgradedChecker.checkForUpdates(manual: true)
         #expect(r3 == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 3)))
-        #expect(!checker.hasUnacknowledgedUpdate)
+        #expect(!upgradedChecker.hasUnacknowledgedUpdate)
 
         // 4) 远端返回旧版本 v1.1.1：绝不误报更新
-        let oldData = try makeReleaseJSON(
-            tag: "v1.1.1",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.1"
-        )
+        let oldData = try makeReleaseJSON(tag: "v1.1.1")
         recorder.nextHandler = { _ in
             UpdateHTTPResponse(statusCode: 200, data: oldData, etag: "\"etag-111\"")
         }
-        let r4 = await checker.checkForUpdates(manual: true)
+        let r4 = await upgradedChecker.checkForUpdates(manual: true)
         #expect(r4 == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 1)))
-        #expect(!checker.hasUnacknowledgedUpdate)
+        #expect(!upgradedChecker.hasUnacknowledgedUpdate)
     }
 
     @MainActor
-    @Test("403 限流、500 服务异常与断网：自动检查静默吞错，手动检查展示简洁中文提示")
-    func errorDegradationAutoVsManual() async throws {
-        let (defaults, suite) = try makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+    @Test("200 响应不含 ETag 时必须清除旧缓存 ETag，不再携带过期 If-None-Match")
+    func missingETagOn200ClearsStaleETag() async throws {
+        let storage = InMemoryUpdateStorage()
 
         let recorder = RequestRecorder()
         let checker = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
+            currentVersionProvider: { "1.1.2" },
+            fetch: { try recorder.handle($0) },
+            autoCheckEnabled: { true }
+        )
+
+        let v113 = try makeReleaseJSON(tag: "v1.1.3")
+        recorder.nextHandler = { _ in UpdateHTTPResponse(statusCode: 200, data: v113, etag: "\"etag-old\"") }
+        _ = await checker.checkForUpdates(manual: true)
+        #expect(storage.string(forKey: UpdateCheckerKeys.etag) == "\"etag-old\"")
+
+        // 第二次 200 未返回 ETag -> 应清除旧 ETag
+        let v114 = try makeReleaseJSON(tag: "v1.1.4")
+        recorder.nextHandler = { _ in UpdateHTTPResponse(statusCode: 200, data: v114, etag: nil) }
+        _ = await checker.checkForUpdates(manual: true)
+        #expect(recorder.requests[1].value(forHTTPHeaderField: "If-None-Match") == "\"etag-old\"")
+        #expect(storage.string(forKey: UpdateCheckerKeys.etag) == nil)
+
+        // 第三次请求不应再携带过期的 If-None-Match
+        _ = await checker.checkForUpdates(manual: true)
+        #expect(recorder.requests[2].value(forHTTPHeaderField: "If-None-Match") == nil)
+    }
+
+    @MainActor
+    @Test("403 限流、500 服务异常与断网：自动检查静默吞错，手动检查展示简洁中文提示；已发现新版在重查失败时保留")
+    func errorDegradationAndPreserveAvailableOnManualRecheckFailure() async throws {
+        let storage = InMemoryUpdateStorage()
+
+        let recorder = RequestRecorder()
+        let checker = UpdateChecker(
+            storage: storage,
             currentVersionProvider: { "1.1.2" },
             fetch: { try recorder.handle($0) },
             autoCheckEnabled: { true }
@@ -355,76 +449,102 @@ struct UpdateCheckerTests {
         let manualNet = await checker.checkForUpdates(manual: true)
         #expect(manualNet == .failed(.networkError))
         #expect(checker.status == .failed("暂时无法连接 GitHub，请稍后重试"))
+
+        // 回归验证：已处于 .available(v1.1.3) 时，用户手动重查遇到断网/403，必须保留原新版与操作按钮
+        let v113 = try makeReleaseJSON(tag: "v1.1.3")
+        recorder.nextHandler = { _ in UpdateHTTPResponse(statusCode: 200, data: v113, etag: "\"e113\"") }
+        _ = await checker.checkForUpdates(manual: true)
+        #expect(checker.availableRelease?.displayTag == "v1.1.3")
+
+        recorder.nextHandler = { _ in throw URLError(.notConnectedToInternet) }
+        let recheckFail = await checker.checkForUpdates(manual: true)
+        #expect(recheckFail == .failed(.networkError))
+        #expect(checker.hasUnacknowledgedUpdate)
+        #expect(checker.availableRelease?.displayTag == "v1.1.3")
+
+        recorder.nextHandler = { _ in UpdateHTTPResponse(statusCode: 403, data: Data(), etag: nil) }
+        let recheck403 = await checker.checkForUpdates(manual: true)
+        #expect(recheck403 == .failed(.rateLimited))
+        #expect(checker.availableRelease?.displayTag == "v1.1.3")
     }
 
-    // MARK: - 5. 冷却节流、自动开关与忽略版本
+    // MARK: - 5. 冷却节流、唤醒触发、自动开关与忽略版本
 
     @MainActor
-    @Test("24 小时冷却节流与自动检查开关关闭跳过")
-    func cooldownAndAutoSwitchPolicy() async throws {
-        let (defaults, suite) = try makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+    @Test("24 小时冷却节流、自动开关关闭跳过与系统唤醒触发受冷却和开关控制")
+    func cooldownAutoSwitchAndWakePolicy() async throws {
+        let storage = InMemoryUpdateStorage()
 
         let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
         let autoOn = BoolBox(false)
         let recorder = RequestRecorder()
-        let sameData = try makeReleaseJSON(
-            tag: "v1.1.2",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.2"
-        )
+        let sameData = try makeReleaseJSON(tag: "v1.1.2")
         recorder.nextHandler = { _ in UpdateHTTPResponse(statusCode: 200, data: sameData, etag: "\"etag-112\"") }
 
         let checker = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
             currentVersionProvider: { "1.1.2" },
             now: { clock.current },
             fetch: { try recorder.handle($0) },
             autoCheckEnabled: { autoOn.value }
         )
 
-        // 自动开关关闭：自动检查直接跳过，不发网络请求
+        // 自动开关关闭：自动检查与唤醒检查均跳过，不发网络请求
         #expect(await checker.checkForUpdates(manual: false) == .throttled)
+        #expect(await checker.handleSystemWake() == .throttled)
         #expect(recorder.requests.isEmpty)
 
         // 自动开关关闭：手动检查不受影响，正常请求
         #expect(await checker.checkForUpdates(manual: true) == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 2)))
         #expect(recorder.requests.count == 1)
 
-        // 开启自动检查，但刚检查过（处于 24h 冷却期内）-> 自动检查节流
+        // 开启自动检查，但刚检查过（处于 24h 冷却期内）-> 自动检查与唤醒检查均节流
         autoOn.value = true
         clock.current = clock.current.addingTimeInterval(23 * 3600 + 59 * 60)
         #expect(await checker.checkForUpdates(manual: false) == .throttled)
+        #expect(await checker.handleSystemWake() == .throttled)
         #expect(recorder.requests.count == 1)
 
         // 冷却期内手动检查不受冷却限制
         _ = await checker.checkForUpdates(manual: true)
         #expect(recorder.requests.count == 2)
 
-        // 超过 24 小时后自动检查放行
+        // 超过 24 小时后唤醒触发放行
         clock.current = clock.current.addingTimeInterval(24 * 3600 + 5)
-        #expect(await checker.checkForUpdates(manual: false) == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 2)))
+        #expect(await checker.handleSystemWake() == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 2)))
         #expect(recorder.requests.count == 3)
+
+        // 验证 NotchVisibilityCoordinator 仅在 .wake 事件时回调 onWake
+        var wakeCallbackCount = 0
+        let coordinator = NotchVisibilityCoordinator(
+            inputs: {
+                NotchVisibilityInputs(hideInFullscreen: true, menuBarVisible: true, hasBlockingInteraction: false, petEnabled: true)
+            },
+            rebuildGeometry: {},
+            applyPanel: { _ in },
+            applyPet: { _, _ in },
+            onWake: { wakeCallbackCount += 1 }
+        )
+        coordinator.handle(.launch)
+        coordinator.handle(.sleep)
+        coordinator.handle(.spaceChange)
+        #expect(wakeCallbackCount == 0)
+        coordinator.handle(.wake)
+        #expect(wakeCallbackCount == 1)
     }
 
     @MainActor
     @Test("忽略指定版本后自动检查静默，更高版本重新唤醒，手动检查仍正常展示")
     func skipVersionBehaviorAndHigherVersionWakeup() async throws {
-        let (defaults, suite) = try makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = InMemoryUpdateStorage()
 
         let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
         let recorder = RequestRecorder()
-        let v113Data = try makeReleaseJSON(
-            tag: "v1.1.3",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.3"
-        )
-        let v114Data = try makeReleaseJSON(
-            tag: "v1.1.4",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.4"
-        )
+        let v113Data = try makeReleaseJSON(tag: "v1.1.3")
+        let v114Data = try makeReleaseJSON(tag: "v1.1.4")
 
         let checker = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
             currentVersionProvider: { "1.1.2" },
             now: { clock.current },
             fetch: { try recorder.handle($0) },
@@ -474,43 +594,59 @@ struct UpdateCheckerTests {
     }
 
     @MainActor
-    @Test("前往下载、复制一键升级命令与冷启动缓存恢复")
+    @Test("前往下载结果分类、复制一键升级命令与冷启动缓存恢复")
     func actionsAndColdStartCacheHydration() async throws {
-        let (defaults, suite) = try makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = InMemoryUpdateStorage()
 
         var openedURL: URL?
+        var shouldSucceedOpen = true
         var copiedText: String?
-        let v115Data = try makeReleaseJSON(
-            tag: "v1.1.5",
-            htmlURL: "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.5"
-        )
+        let v115Data = try makeReleaseJSON(tag: "v1.1.5")
 
         let checker = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
             currentVersionProvider: { "1.1.2" },
             fetch: { _ in UpdateHTTPResponse(statusCode: 200, data: v115Data, etag: "\"e115\"") },
             autoCheckEnabled: { true },
             openURL: { url in
                 openedURL = url
-                return true
+                return shouldSucceedOpen
             },
             copyText: { text in
                 copiedText = text
             }
         )
 
+        // 尚未发现新版时区分返回 .noAvailableUpdate
+        #expect(checker.openDownloadPage() == .noAvailableUpdate)
+
         _ = await checker.checkForUpdates(manual: true)
-        #expect(checker.openDownloadPage() == true)
-        #expect(openedURL?.absoluteString == "https://github.com/songguo-ai/PineNotch/releases/tag/v1.1.5")
+        #expect(checker.openDownloadPage() == .opened)
+        #expect(openedURL?.absoluteString == releaseURL(tag: "v1.1.5"))
+
+        // 浏览器打开失败时区分返回 .openFailed，而非误报“未通过安全校验”
+        shouldSucceedOpen = false
+        #expect(checker.openDownloadPage() == .openFailed)
+
+        // 若状态中出现不受信任的 URL，二次校验拦截并返回 .untrustedURL
+        let untrusted = GitHubReleaseInfo(
+            tagName: "v9.9.9",
+            version: SemanticVersion(major: 9, minor: 9, patch: 9),
+            htmlURL: try #require(URL(string: "https://evil.example.com/PineNotch.dmg")),
+            name: nil,
+            notesSummary: nil,
+            publishedAt: nil
+        )
+        checker.status = .available(untrusted)
+        #expect(checker.openDownloadPage() == .untrustedURL)
 
         checker.copyInstallCommand()
-        #expect(copiedText == "curl -fsSL https://raw.githubusercontent.com/songguo-ai/PineNotch/main/scripts/install.sh | bash")
+        #expect(copiedText == GitHubReleaseParser.installCommand)
         #expect(checker.copiedInstallCommand == true)
 
         // 重建实例（模拟重启）：开启自动检查时从本地缓存零网络恢复新版角标
         let restarted = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
             currentVersionProvider: { "1.1.2" },
             fetch: { _ in Issue.record("冷启动缓存恢复不应发起网络请求"); throw URLError(.cancelled) },
             autoCheckEnabled: { true }
@@ -520,7 +656,7 @@ struct UpdateCheckerTests {
 
         // 若用户已升级到 v1.1.5，重启后缓存不再误报角标
         let upgraded = UpdateChecker(
-            defaults: defaults,
+            storage: storage,
             currentVersionProvider: { "1.1.5" },
             autoCheckEnabled: { true }
         )

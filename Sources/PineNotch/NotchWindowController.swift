@@ -1259,7 +1259,8 @@ final class NotchWindowController: NSObject {
                 },
                 rebuildGeometry: { [weak self] in self?.rebuildForScreenChange() },
                 applyPanel: { [weak self] shown in self?.applyPanelVisibility(shown) },
-                applyPet: { [weak self] event, decision in self?.petController?.syncVisibility(event, decision) }
+                applyPet: { [weak self] event, decision in self?.petController?.syncVisibility(event, decision) },
+                onWake: { [weak self] in self?.store.handleSystemWakeForUpdates() }
             )
             visibilityCoordinator = coordinator
             coordinator.start(panel: panel)

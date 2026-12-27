@@ -282,6 +282,14 @@ enum UpdateCheckResult: Equatable, Sendable {
     case failed(UpdateCheckError)
 }
 
+/// 打开下载页的确定性结果（区分无可用更新、链接未通过安全校验与系统浏览器打开失败）
+enum UpdateDownloadOpenResult: Equatable, Sendable {
+    case opened
+    case noAvailableUpdate
+    case untrustedURL
+    case openFailed
+}
+
 /// UI 展示态（可观测）
 enum UpdateCheckStatus: Equatable, Sendable {
     case idle
@@ -448,6 +456,33 @@ enum GitHubReleaseParser {
     }
 }
 
+/// 更新状态持久化存储抽象（生产环境走 `PineNotchPaths.defaults`，单测可注入纯内存实现，绝不向 `~/Library/Preferences/` 写入残留 plist）
+protocol UpdatePreferencesStorage: AnyObject, Sendable {
+    func double(forKey key: String) -> Double
+    func string(forKey key: String) -> String?
+    func data(forKey key: String) -> Data?
+    func set(_ value: Double, forKey key: String)
+    func set(_ value: String, forKey key: String)
+    func set(_ value: Data, forKey key: String)
+    func removeObject(forKey key: String)
+}
+
+final class UserDefaultsUpdateStorage: UpdatePreferencesStorage, @unchecked Sendable {
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = PineNotchPaths.defaults) {
+        self.defaults = defaults
+    }
+
+    func double(forKey key: String) -> Double { defaults.double(forKey: key) }
+    func string(forKey key: String) -> String? { defaults.string(forKey: key) }
+    func data(forKey key: String) -> Data? { defaults.data(forKey: key) }
+    func set(_ value: Double, forKey key: String) { defaults.set(value, forKey: key) }
+    func set(_ value: String, forKey key: String) { defaults.set(value, forKey: key) }
+    func set(_ value: Data, forKey key: String) { defaults.set(value, forKey: key) }
+    func removeObject(forKey key: String) { defaults.removeObject(forKey: key) }
+}
+
 /// 轻量、克制、零重依赖的 GitHub Releases 版本检测与提醒状态管理器
 /// - 无高频定时器：冷启动后单次延迟 15 秒静默检查，24 小时冷却节流
 /// - 绝不自动下载覆盖，仅展示清晰状态与「前往下载 / 复制一键升级命令 / 忽略此版本」
@@ -462,9 +497,12 @@ final class UpdateChecker {
     var status: UpdateCheckStatus = .idle
     var lastCheckedAt: Date?
     var copiedInstallCommand: Bool = false
+    /// 可观测的请求进行中标志（自动检查进行中也能在界面如实展示「正在检查…」，不静默吞点击）
+    private(set) var isChecking: Bool = false
 
-    @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let currentVersionProvider: @Sendable () -> String
+    @ObservationIgnored private let storage: any UpdatePreferencesStorage
+    @ObservationIgnored private let cachedCurrentVersionString: String
+    @ObservationIgnored private let cachedCurrentVersion: SemanticVersion?
     @ObservationIgnored private let nowProvider: @Sendable () -> Date
     @ObservationIgnored private let fetchHandler: FetchHandler
     @ObservationIgnored private let autoCheckEnabledProvider: @MainActor () -> Bool
@@ -476,21 +514,30 @@ final class UpdateChecker {
     @ObservationIgnored private let cooldownSeconds: TimeInterval
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var copyResetWorkItem: DispatchWorkItem?
-    @ObservationIgnored private var isCheckingInFlight: Bool = false
+
+    /// 独立无磁盘缓存 URLSession（不写 HTTP 磁盘缓存，且限制单次请求与整资源超时防止慢速挂起）
+    nonisolated private static let ephemeralSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config)
+    }()
 
     var currentVersionString: String {
-        currentVersionProvider()
+        cachedCurrentVersionString
     }
 
     var currentVersion: SemanticVersion? {
-        SemanticVersion(currentVersionString)
+        cachedCurrentVersion
     }
 
     var currentVersionDisplay: String {
-        if let semver = currentVersion {
+        if let semver = cachedCurrentVersion {
             return semver.displayTag
         }
-        let raw = currentVersionString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = cachedCurrentVersionString.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty { return "未知版本" }
         return raw.hasPrefix("v") || raw.hasPrefix("V") ? raw : "v\(raw)"
     }
@@ -505,13 +552,8 @@ final class UpdateChecker {
         availableRelease != nil
     }
 
-    var isChecking: Bool {
-        if case .checking = status { return true }
-        return isCheckingInFlight
-    }
-
     init(
-        defaults: UserDefaults = PineNotchPaths.defaults,
+        storage: any UpdatePreferencesStorage = UserDefaultsUpdateStorage(),
         currentVersionProvider: @escaping @Sendable () -> String = { AppVersionProvider.currentVersion() },
         now: @escaping @Sendable () -> Date = { Date() },
         fetch: @escaping FetchHandler = { try await UpdateChecker.liveFetch($0) },
@@ -526,8 +568,10 @@ final class UpdateChecker {
         startupDelaySeconds: TimeInterval = UpdateChecker.defaultStartupDelaySeconds,
         cooldownSeconds: TimeInterval = UpdateChecker.defaultCooldownSeconds
     ) {
-        self.defaults = defaults
-        self.currentVersionProvider = currentVersionProvider
+        self.storage = storage
+        let resolvedVersion = currentVersionProvider()
+        self.cachedCurrentVersionString = resolvedVersion
+        self.cachedCurrentVersion = SemanticVersion(resolvedVersion)
         self.nowProvider = now
         self.fetchHandler = fetch
         self.autoCheckEnabledProvider = autoCheckEnabled
@@ -538,7 +582,7 @@ final class UpdateChecker {
         self.startupDelaySeconds = max(0, startupDelaySeconds)
         self.cooldownSeconds = max(0, cooldownSeconds)
 
-        let savedTs = defaults.double(forKey: UpdateCheckerKeys.lastCheckedAt)
+        let savedTs = storage.double(forKey: UpdateCheckerKeys.lastCheckedAt)
         if savedTs > 0 {
             self.lastCheckedAt = Date(timeIntervalSince1970: savedTs)
         }
@@ -567,6 +611,12 @@ final class UpdateChecker {
         startupTask = nil
     }
 
+    /// 系统唤醒时顺手触发一次受 24h 冷却与开关保护的检查（面向常驻不重启用户，零额外 Timer）
+    @discardableResult
+    func handleSystemWake() async -> UpdateCheckResult {
+        await checkForUpdates(manual: false)
+    }
+
     func shouldRunAutoCheck(now: Date? = nil) -> Bool {
         guard autoCheckEnabledProvider() else { return false }
         let current = now ?? nowProvider()
@@ -580,7 +630,7 @@ final class UpdateChecker {
     }
 
     func skippedVersionString() -> String? {
-        defaults.string(forKey: UpdateCheckerKeys.skippedVersion)
+        storage.string(forKey: UpdateCheckerKeys.skippedVersion)
     }
 
     func isVersionSkipped(_ version: SemanticVersion) -> Bool {
@@ -596,27 +646,38 @@ final class UpdateChecker {
         if !manual && !shouldRunAutoCheck() {
             return .throttled
         }
-        if isCheckingInFlight {
+        if isChecking {
             return .throttled
         }
 
         let previousStatus = status
-        isCheckingInFlight = true
-        if manual {
+        let preserveAvailableOnError: Bool = {
+            if case .available = previousStatus { return true }
+            return false
+        }()
+        isChecking = true
+        if manual && !preserveAvailableOnError {
             status = .checking
         }
-        defer { isCheckingInFlight = false }
+        defer { isChecking = false }
 
-        let currentVerText = currentVersionString
-        guard let currentSemVer = SemanticVersion(currentVerText) else {
-            let err = UpdateCheckError.invalidResponse
-            status = manual ? .failed(err.userFriendlyMessage) : previousStatus
+        func applyFailure(_ err: UpdateCheckError) -> UpdateCheckResult {
+            // 若当前已展示已发现的新版，手动重查失败时保留原新版与下载/复制按钮，不覆盖为 .failed
+            if manual && !preserveAvailableOnError {
+                status = .failed(err.userFriendlyMessage)
+            } else {
+                status = previousStatus
+            }
             return .failed(err)
+        }
+
+        guard let currentSemVer = cachedCurrentVersion else {
+            return applyFailure(.invalidResponse)
         }
 
         // 只有同时存在有效缓存 Release 与 ETag 时才携带 If-None-Match，确保 304 可无损还原版本信息
         let cachedRelease = loadCachedRelease()
-        let etagToSend = (cachedRelease != nil) ? defaults.string(forKey: UpdateCheckerKeys.etag) : nil
+        let etagToSend = (cachedRelease != nil) ? storage.string(forKey: UpdateCheckerKeys.etag) : nil
         let request = GitHubReleaseParser.makeRequest(
             currentVersion: currentSemVer.shortString,
             etag: etagToSend,
@@ -628,9 +689,7 @@ final class UpdateChecker {
         do {
             response = try await fetchHandler(request)
         } catch {
-            let err = UpdateCheckError.networkError
-            status = manual ? .failed(err.userFriendlyMessage) : previousStatus
-            return .failed(err)
+            return applyFailure(.networkError)
         }
 
         let checkedAt = nowProvider()
@@ -645,19 +704,17 @@ final class UpdateChecker {
             do {
                 parsed = try GitHubReleaseParser.parse(data: response.data, repoSlug: repoSlug)
             } catch let err as UpdateCheckError {
-                status = manual ? .failed(err.userFriendlyMessage) : previousStatus
-                return .failed(err)
+                return applyFailure(err)
             } catch {
-                let err = UpdateCheckError.invalidResponse
-                status = manual ? .failed(err.userFriendlyMessage) : previousStatus
-                return .failed(err)
+                return applyFailure(.invalidResponse)
             }
 
             recordLastCheckedAt(checkedAt)
 
             switch parsed {
             case .ignoredPreOrDraft:
-                // 跳过 draft / prerelease：不缓存其 ETag，按暂无更新稳定版处理
+                // 跳过 draft / prerelease：同时清除旧 ETag，避免后续继续携带过期条件请求
+                storage.removeObject(forKey: UpdateCheckerKeys.etag)
                 status = .upToDate(checkedAt: checkedAt)
                 return .upToDate(latestVersion: nil)
 
@@ -667,32 +724,28 @@ final class UpdateChecker {
             }
 
         case 403, 429:
-            let err = UpdateCheckError.rateLimited
-            status = manual ? .failed(err.userFriendlyMessage) : previousStatus
-            return .failed(err)
+            return applyFailure(.rateLimited)
 
         default:
-            let err = UpdateCheckError.httpError(response.statusCode)
-            status = manual ? .failed(err.userFriendlyMessage) : previousStatus
-            return .failed(err)
+            return applyFailure(.httpError(response.statusCode))
         }
     }
 
     /// 忽略当前发现的版本：静默收起自动提醒；出现更高版本或手动点「检查更新」仍会正常展示
     func skipCurrentAvailableUpdate() {
         guard case .available(let release) = status else { return }
-        defaults.set(release.version.shortString, forKey: UpdateCheckerKeys.skippedVersion)
+        storage.set(release.version.shortString, forKey: UpdateCheckerKeys.skippedVersion)
         status = .skipped(release)
     }
 
-    /// 安全打开 GitHub Release 下载页（打开前再次校验白名单域名与仓库前缀）
+    /// 安全打开 GitHub Release 下载页（打开前再次校验白名单域名与仓库前缀，并区分各类失败原因）
     @discardableResult
-    func openDownloadPage() -> Bool {
-        guard let release = availableRelease else { return false }
+    func openDownloadPage() -> UpdateDownloadOpenResult {
+        guard let release = availableRelease else { return .noAvailableUpdate }
         guard GitHubReleaseParser.isAllowedReleaseURL(release.htmlURL, repoSlug: repoSlug) else {
-            return false
+            return .untrustedURL
         }
-        return openURLHandler(release.htmlURL)
+        return openURLHandler(release.htmlURL) ? .opened : .openFailed
     }
 
     /// 复制一键升级命令到剪贴板并给出简短已复制反馈
@@ -747,20 +800,22 @@ final class UpdateChecker {
 
     private func recordLastCheckedAt(_ date: Date) {
         lastCheckedAt = date
-        defaults.set(date.timeIntervalSince1970, forKey: UpdateCheckerKeys.lastCheckedAt)
+        storage.set(date.timeIntervalSince1970, forKey: UpdateCheckerKeys.lastCheckedAt)
     }
 
     private func saveCachedRelease(_ release: GitHubReleaseInfo, etag: String?) {
         if let encoded = try? JSONEncoder().encode(release) {
-            defaults.set(encoded, forKey: UpdateCheckerKeys.cachedRelease)
+            storage.set(encoded, forKey: UpdateCheckerKeys.cachedRelease)
         }
         if let etag = etag?.trimmingCharacters(in: .whitespacesAndNewlines), !etag.isEmpty {
-            defaults.set(etag, forKey: UpdateCheckerKeys.etag)
+            storage.set(etag, forKey: UpdateCheckerKeys.etag)
+        } else {
+            storage.removeObject(forKey: UpdateCheckerKeys.etag)
         }
     }
 
     private func loadCachedRelease() -> GitHubReleaseInfo? {
-        guard let data = defaults.data(forKey: UpdateCheckerKeys.cachedRelease),
+        guard let data = storage.data(forKey: UpdateCheckerKeys.cachedRelease),
               let release = try? JSONDecoder().decode(GitHubReleaseInfo.self, from: data),
               GitHubReleaseParser.isAllowedReleaseURL(release.htmlURL, repoSlug: repoSlug) else {
             return nil
@@ -769,7 +824,7 @@ final class UpdateChecker {
     }
 
     nonisolated static func liveFetch(_ request: URLRequest) async throws -> UpdateHTTPResponse {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ephemeralSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw UpdateCheckError.invalidResponse
         }

@@ -3528,6 +3528,7 @@ private struct InlineSettingsView: View {
                         .padding(.horizontal, 8.5)
                         .padding(.vertical, 4)
                         .background(NotchPalette.emerald, in: Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(NotchSpringButtonStyle())
 
@@ -3545,16 +3546,20 @@ private struct InlineSettingsView: View {
                             (updateChecker.copiedInstallCommand ? NotchPalette.emerald.opacity(0.18) : Color.white.opacity(0.12)),
                             in: Capsule()
                         )
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(NotchSpringButtonStyle())
 
-                    Button("忽略此版本", action: onSkipUpdate)
-                        .buttonStyle(NotchSpringButtonStyle())
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.62))
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.07), in: Capsule())
+                    Button(action: onSkipUpdate) {
+                        Text("忽略此版本")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.07), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(NotchSpringButtonStyle())
 
                     Spacer(minLength: 0)
                 }

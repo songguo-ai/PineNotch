@@ -65,17 +65,20 @@ final class NotchVisibilityCoordinator {
     private let rebuildGeometry: () -> Void
     private let applyPanel: (_ shown: Bool) -> Void
     private let applyPet: (_ event: NotchVisibilityEvent, _ decision: NotchVisibilityDecision) -> Void
+    private let onWake: (() -> Void)?
 
     init(
         inputs: @escaping () -> NotchVisibilityInputs,
         rebuildGeometry: @escaping () -> Void,
         applyPanel: @escaping (_ shown: Bool) -> Void,
-        applyPet: @escaping (_ event: NotchVisibilityEvent, _ decision: NotchVisibilityDecision) -> Void
+        applyPet: @escaping (_ event: NotchVisibilityEvent, _ decision: NotchVisibilityDecision) -> Void,
+        onWake: (() -> Void)? = nil
     ) {
         self.inputs = inputs
         self.rebuildGeometry = rebuildGeometry
         self.applyPanel = applyPanel
         self.applyPet = applyPet
+        self.onWake = onWake
     }
 
     func start(panel: NSWindow) {
@@ -134,5 +137,6 @@ final class NotchVisibilityCoordinator {
         // 面板被系统重排时不再反向排序面板，避免回调循环
         if event != .panelOrdered { applyPanel(d.panelShown) }
         applyPet(event, d)
+        if event == .wake { onWake?() }
     }
 }

@@ -1901,13 +1901,30 @@ final class NotchStore {
     func checkForUpdates(manual: Bool = true) {
         Task { [weak self] in
             guard let self else { return }
-            _ = await self.updateChecker.checkForUpdates(manual: manual)
+            let result = await self.updateChecker.checkForUpdates(manual: manual)
+            if manual, case .failed(let err) = result, self.updateChecker.hasUnacknowledgedUpdate {
+                self.showToast(err.userFriendlyMessage, isWarning: true, duration: 3.5)
+            }
+        }
+    }
+
+    func handleSystemWakeForUpdates() {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.updateChecker.handleSystemWake()
         }
     }
 
     func openUpdateDownloadPage() {
-        if !updateChecker.openDownloadPage() {
+        switch updateChecker.openDownloadPage() {
+        case .opened:
+            break
+        case .noAvailableUpdate:
+            showToast("当前暂无可下载的新版本", isWarning: true)
+        case .untrustedURL:
             showToast("下载链接未通过安全校验，请前往 GitHub Releases 查看", isWarning: true)
+        case .openFailed:
+            showToast("无法打开系统浏览器，请手动前往 GitHub Releases 下载", isWarning: true)
         }
     }
 
