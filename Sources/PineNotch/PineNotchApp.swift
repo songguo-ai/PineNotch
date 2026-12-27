@@ -120,6 +120,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "预览三端多阶段动效 (12秒)", action: #selector(previewAnimations), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "立即刷新数据与额度", action: #selector(refreshNow), keyEquivalent: "r"))
+        let updateItem = NSMenuItem(
+            title: "检查更新…（当前 \(store.updateChecker.currentVersionDisplay)）",
+            action: #selector(checkForUpdatesFromMenu),
+            keyEquivalent: ""
+        )
+        updateItem.tag = Self.updateMenuTag
+        menu.addItem(updateItem)
         menu.addItem(NSMenuItem(title: "切换提示音开关", action: #selector(toggleSound), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出松果灵动岛", action: #selector(quitApp), keyEquivalent: "q"))
@@ -135,10 +142,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ("拔河", .tug), ("脚滑", .slip), ("缩树洞", .hide), ("拍橙铃", .decide), ("摘果庆功", .done),
     ]
     private static let conflictTag = 9071
+    private static let updateMenuTag = 9072
 
-    /// 每次打开菜单栏都实时检测同位冲突，有则在最上方置顶提示
+    /// 每次打开菜单栏都实时检测同位冲突，有则在最上方置顶提示，同时刷新更新菜单文案
     nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
         MainActor.assumeIsolated {
+            if let updateItem = menu.item(withTag: Self.updateMenuTag) {
+                if let release = store.updateChecker.availableRelease {
+                    updateItem.title = "发现新版本 \(release.displayTag) — 查看更新…"
+                } else {
+                    updateItem.title = "检查更新…（当前 \(store.updateChecker.currentVersionDisplay)）"
+                }
+            }
             while let old = menu.item(withTag: Self.conflictTag) { menu.removeItem(old) }
             let found = NotchConflictDetector.currentConflicts()
             guard !found.isEmpty else { return }
@@ -190,6 +205,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshNow() {
         store.refreshNow(forceQuota: true)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        let alreadyShowingAvailable = store.updateChecker.hasUnacknowledgedUpdate
+        notchController?.openSettings(anchor: "settings-updates")
+        if !alreadyShowingAvailable {
+            store.checkForUpdates(manual: true)
+        }
     }
 
     @objc private func toggleSound() {

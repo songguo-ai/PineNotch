@@ -1510,9 +1510,10 @@ struct NotchView: View {
                         HeaderIconButton(
                             icon: "gearshape",
                             tint: store.showSettingsOverlay ? NotchPalette.skyBlue : .white,
-                            tooltip: "偏好设置",
-                            quiet: !store.showSettingsOverlay,
-                            isActive: store.showSettingsOverlay
+                            tooltip: store.updateChecker.availableRelease.map { "偏好设置 · 发现新版本 \($0.displayTag)" } ?? "偏好设置",
+                            quiet: !store.showSettingsOverlay && !store.updateChecker.hasUnacknowledgedUpdate,
+                            isActive: store.showSettingsOverlay,
+                            badgeDot: store.updateChecker.hasUnacknowledgedUpdate
                         ) {
                             withAnimation(NotchMotion.cardFlow) {
                                 store.isTypingReply = false
@@ -1647,6 +1648,7 @@ struct NotchView: View {
                         if store.showSettingsOverlay {
                             InlineSettingsView(
                                 settings: store.settings,
+                                updateChecker: store.updateChecker,
                                 isAccessibilityTrusted: store.isAccessibilityTrusted,
                                 isOrcaRunning: OrcaBridge.isOrcaRunning(),
                                 orcaSessionCount: store.sessions.filter { $0.isOrcaSession }.count,
@@ -1663,7 +1665,12 @@ struct NotchView: View {
                                         store.triggerWhisperDemo()
                                     }
                                 },
-                                onTestPush: { store.sendTestPush() }
+                                onTestPush: { store.sendTestPush() },
+                                onCheckUpdates: { store.checkForUpdates(manual: true) },
+                                onOpenUpdateDownload: { store.openUpdateDownloadPage() },
+                                onCopyUpdateCommand: { store.copyUpdateInstallCommand() },
+                                onSkipUpdate: { store.skipAvailableUpdate() },
+                                onJumpToUpdates: { store.pendingSettingsAnchor = "settings-updates" }
                             )
                         } else {
                             if store.activeApproval != nil || store.activeQuestion != nil {
@@ -1732,7 +1739,7 @@ struct NotchView: View {
                     measuredExpandedContentHeight = 0
                     scrollProxy.scrollTo("notch-scroll-top", anchor: .top)
                 }
-                .onChange(of: store.pendingSettingsAnchor) { _, anchor in
+                .onChange(of: store.pendingSettingsAnchor, initial: true) { _, anchor in
                     guard let anchor else { return }
                     // 等面板展开、设置页布局完成后再滚动到目标分组
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -3014,7 +3021,14 @@ struct NotchView: View {
 // MARK: - 内置轻量设置面板
 
 private struct InlineSettingsView: View {
+    private static let checkedAtFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
     @Bindable var settings: AppSettings
+    let updateChecker: UpdateChecker
     let isAccessibilityTrusted: Bool
     let isOrcaRunning: Bool
     let orcaSessionCount: Int
@@ -3027,6 +3041,11 @@ private struct InlineSettingsView: View {
     let onHotKeyPresetChanged: () -> Void
     let onPreviewWhisper: () -> Void
     let onTestPush: () -> Void
+    let onCheckUpdates: () -> Void
+    let onOpenUpdateDownload: () -> Void
+    let onCopyUpdateCommand: () -> Void
+    let onSkipUpdate: () -> Void
+    let onJumpToUpdates: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3049,6 +3068,34 @@ private struct InlineSettingsView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
+                Button(action: onJumpToUpdates) {
+                    if let release = updateChecker.availableRelease {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(NotchPalette.emerald)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("新版本 \(release.displayTag)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(NotchPalette.emerald)
+                        }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2.5)
+                        .background(NotchPalette.emerald.opacity(0.16), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(NotchPalette.emerald.opacity(0.36), lineWidth: 0.6)
+                        )
+                    } else {
+                        Text(updateChecker.currentVersionDisplay)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                    }
+                }
+                .buttonStyle(NotchSpringButtonStyle())
+                .help("跳至版本与更新")
             }
 
             // Orca 主力通道实时诊断卡
@@ -3353,6 +3400,9 @@ private struct InlineSettingsView: View {
             .padding(10)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
 
+            updateSettingsGroup
+                .id("settings-updates")
+
             HStack {
                 Text("悬停顶部刘海展开 · 点击外部或按 Esc 收起")
                     .font(.system(size: 10))
@@ -3363,6 +3413,200 @@ private struct InlineSettingsView: View {
         }
         .onAppear {
             settings.syncLaunchAtLoginStatus()
+        }
+    }
+
+    // MARK: 版本与更新（GitHub Releases）
+
+    private var updateSettingsGroup: some View {
+        let hasUpdate = updateChecker.hasUnacknowledgedUpdate
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("版本与更新")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                Text("当前版本 \(updateChecker.currentVersionDisplay)")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.09), in: Capsule())
+                Spacer(minLength: 4)
+                Button {
+                    onCheckUpdates()
+                } label: {
+                    HStack(spacing: 4) {
+                        if updateChecker.isChecking {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                        }
+                        Text(updateChecker.isChecking ? "正在检查…" : "检查更新")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(updateChecker.isChecking ? .white.opacity(0.6) : NotchPalette.skyBlue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(NotchPalette.skyBlue.opacity(updateChecker.isChecking ? 0.10 : 0.16), in: Capsule())
+                }
+                .buttonStyle(NotchSpringButtonStyle())
+                .disabled(updateChecker.isChecking)
+            }
+
+            updateStatusContent
+
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动检查更新")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Text("启动后静默检查 GitHub Releases，24 小时冷却不打扰，绝不静默覆盖")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.48))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Toggle("", isOn: $settings.autoCheckUpdates)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(
+            (hasUpdate ? NotchPalette.emerald.opacity(0.09) : Color.white.opacity(0.06)),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(hasUpdate ? NotchPalette.emerald.opacity(0.36) : Color.clear, lineWidth: 0.8)
+        )
+    }
+
+    @ViewBuilder
+    private var updateStatusContent: some View {
+        switch updateChecker.status {
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(NotchPalette.emerald)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("发现新版本 \(release.displayTag)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(NotchPalette.emerald)
+                    if let name = release.name, !name.isEmpty, name != release.tagName, name != release.displayTag {
+                        Text(name)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if let summary = release.notesSummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    Button(action: onOpenUpdateDownload) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("前往下载")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(NotchPalette.emerald, in: Capsule())
+                    }
+                    .buttonStyle(NotchSpringButtonStyle())
+
+                    Button(action: onCopyUpdateCommand) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: updateChecker.copiedInstallCommand ? "checkmark" : "terminal")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(updateChecker.copiedInstallCommand ? "已复制命令 ✓" : "复制一键升级命令")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(updateChecker.copiedInstallCommand ? NotchPalette.emerald : .white.opacity(0.88))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            (updateChecker.copiedInstallCommand ? NotchPalette.emerald.opacity(0.18) : Color.white.opacity(0.12)),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(NotchSpringButtonStyle())
+
+                    Button("忽略此版本", action: onSkipUpdate)
+                        .buttonStyle(NotchSpringButtonStyle())
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.07), in: Capsule())
+
+                    Spacer(minLength: 0)
+                }
+            }
+
+        case .checking:
+            Text("正在连接 GitHub Releases 检查最新版本…")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.white.opacity(0.62))
+
+        case .upToDate(let checkedAt):
+            let timeSuffix: String = {
+                guard let checkedAt else { return "" }
+                if abs(checkedAt.timeIntervalSinceNow) < 90 {
+                    return " · 刚刚检查"
+                }
+                return " · 上次检查 \(Self.checkedAtFormatter.string(from: checkedAt))"
+            }()
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(NotchPalette.emerald.opacity(0.85))
+                Text("已是最新版本\(timeSuffix)")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.64))
+            }
+
+        case .skipped(let release):
+            Text("已忽略 \(release.displayTag)（出现更新版本或手动点「检查更新」时会再次展示）")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.white.opacity(0.56))
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .failed(let message):
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(NotchPalette.amber)
+                Text(message)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(NotchPalette.amber.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .idle:
+            Text(
+                settings.autoCheckUpdates
+                    ? "已开启自动检查，也可随时点击右上角手动检查最新版本"
+                    : "已关闭自动检查，可随时点击右上角手动检查最新版本"
+            )
+            .font(.system(size: 9.5))
+            .foregroundStyle(.white.opacity(0.52))
         }
     }
 
@@ -3644,6 +3888,7 @@ private struct HeaderIconButton: View {
     var isSpinning: Bool = false
     var quiet: Bool = false
     var isActive: Bool = false
+    var badgeDot: Bool = false
     let action: () -> Void
     @State private var hovering = false
 
@@ -3677,6 +3922,16 @@ private struct HeaderIconButton: View {
                     } else if !quiet {
                         Circle()
                             .fill(Color.white.opacity(0.07))
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if badgeDot {
+                        Circle()
+                            .fill(NotchPalette.emerald)
+                            .frame(width: 5.5, height: 5.5)
+                            .overlay(Circle().stroke(Color.black, lineWidth: 1))
+                            .offset(x: -2, y: 2)
+                            .allowsHitTesting(false)
                     }
                 }
                 .contentShape(Circle())

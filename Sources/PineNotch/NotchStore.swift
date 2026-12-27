@@ -8,6 +8,7 @@ final class NotchStore {
     let settings = AppSettings.shared
     let shelf = ShelfStore()
     let clipboard = ClipboardStore()
+    let updateChecker = UpdateChecker()
 
     var rawSessions: [AgentSessionItem] = []
     var localQuotas: [VendorQuotaItem] = []
@@ -1098,9 +1099,11 @@ final class NotchStore {
         refreshNow(forceQuota: true, forceOrcaFresh: true)
         rescheduleTimer(force: true)
         startFocusTracking()
+        updateChecker.scheduleStartupAutoCheck()
     }
 
     func stop() {
+        updateChecker.cancelScheduledCheck()
         orcaWatcher.stop()
         timer?.invalidate()
         timer = nil
@@ -1893,6 +1896,29 @@ final class NotchStore {
             || contextBanner != nil
             || completionNotice != nil
             || toastMessage != nil
+    }
+
+    func checkForUpdates(manual: Bool = true) {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.updateChecker.checkForUpdates(manual: manual)
+        }
+    }
+
+    func openUpdateDownloadPage() {
+        if !updateChecker.openDownloadPage() {
+            showToast("下载链接未通过安全校验，请前往 GitHub Releases 查看", isWarning: true)
+        }
+    }
+
+    func copyUpdateInstallCommand() {
+        updateChecker.copyInstallCommand()
+        showToast("已复制一键升级命令，在终端粘贴执行即可 ✓", duration: 2.6)
+    }
+
+    func skipAvailableUpdate() {
+        updateChecker.skipCurrentAvailableUpdate()
+        showToast("已忽略此版本提醒（出现更新版本时会再次提醒）", duration: 2.2)
     }
 
     func showToast(_ message: String, isWarning: Bool = false, duration: TimeInterval = 2.4) {

@@ -132,6 +132,10 @@ final class AppSettings {
     var launchAtLogin: Bool {
         didSet { applyLaunchAgent(enabled: launchAtLogin) }
     }
+    /// 自动检查 GitHub Releases 新版本（启动延迟后静默检查，24 小时冷却，绝不自动覆盖）
+    var autoCheckUpdates: Bool {
+        didSet { defaults.set(autoCheckUpdates, forKey: UpdateCheckerKeys.autoCheckEnabled) }
+    }
     /// 离桌手机推送配置（飞书 Webhook / Bark / Telegram）
     var pushChannelRaw: String {
         didSet {
@@ -216,6 +220,9 @@ final class AppSettings {
         let savedPetInteraction = defaults.string(forKey: "pinenotch.pet.interaction") ?? "full"
         self.petInteraction = ["full", "passthrough"].contains(savedPetInteraction) ? savedPetInteraction : "full"
         self.launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
+        self.autoCheckUpdates = defaults.object(forKey: UpdateCheckerKeys.autoCheckEnabled) == nil
+            ? true
+            : defaults.bool(forKey: UpdateCheckerKeys.autoCheckEnabled)
         self.pushChannelRaw = defaults.string(forKey: "pinenotch.pushChannel") ?? PushChannelType.off.rawValue
         self.pushIncludeDetails = defaults.bool(forKey: "pinenotch.pushIncludeDetails")
         let savedIdle = defaults.integer(forKey: "pinenotch.pushAwayIdleSeconds")

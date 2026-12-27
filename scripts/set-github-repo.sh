@@ -34,6 +34,7 @@ FILES=(
     "README.md"
     "README_EN.md"
     "scripts/install.sh"
+    "Sources/PineNotch/UpdateChecker.swift"
 )
 
 python3 - "$CURRENT_REPO" "$NEW_REPO" "${FILES[@]}" <<'PY'
