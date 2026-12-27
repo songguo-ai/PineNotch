@@ -491,7 +491,7 @@ struct UpdateCheckerTests {
 
         // 自动开关关闭：自动检查与唤醒检查均跳过，不发网络请求
         #expect(await checker.checkForUpdates(manual: false) == .throttled)
-        #expect(await checker.handleSystemWake() == .throttled)
+        #expect(await checker.handleSystemWake(delaySeconds: 0) == .throttled)
         #expect(recorder.requests.isEmpty)
 
         // 自动开关关闭：手动检查不受影响，正常请求
@@ -502,7 +502,7 @@ struct UpdateCheckerTests {
         autoOn.value = true
         clock.current = clock.current.addingTimeInterval(23 * 3600 + 59 * 60)
         #expect(await checker.checkForUpdates(manual: false) == .throttled)
-        #expect(await checker.handleSystemWake() == .throttled)
+        #expect(await checker.handleSystemWake(delaySeconds: 0) == .throttled)
         #expect(recorder.requests.count == 1)
 
         // 冷却期内手动检查不受冷却限制
@@ -511,7 +511,7 @@ struct UpdateCheckerTests {
 
         // 超过 24 小时后唤醒触发放行
         clock.current = clock.current.addingTimeInterval(24 * 3600 + 5)
-        #expect(await checker.handleSystemWake() == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 2)))
+        #expect(await checker.handleSystemWake(delaySeconds: 0) == .upToDate(latestVersion: SemanticVersion(major: 1, minor: 1, patch: 2)))
         #expect(recorder.requests.count == 3)
 
         // 验证 NotchVisibilityCoordinator 仅在 .wake 事件时回调 onWake
@@ -641,7 +641,9 @@ struct UpdateCheckerTests {
         #expect(checker.openDownloadPage() == .untrustedURL)
 
         checker.copyInstallCommand()
-        #expect(copiedText == GitHubReleaseParser.installCommand)
+        let cmd = try #require(copiedText)
+        #expect(cmd.contains("curl -fsSL https://raw.githubusercontent.com/\(repoSlug)/main/scripts/install.sh"))
+        #expect(cmd.contains("| bash"))
         #expect(checker.copiedInstallCommand == true)
 
         // 重建实例（模拟重启）：开启自动检查时从本地缓存零网络恢复新版角标

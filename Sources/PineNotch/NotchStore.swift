@@ -1909,10 +1909,7 @@ final class NotchStore {
     }
 
     func handleSystemWakeForUpdates() {
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.updateChecker.handleSystemWake()
-        }
+        updateChecker.scheduleWakeAutoCheck()
     }
 
     func openUpdateDownloadPage() {

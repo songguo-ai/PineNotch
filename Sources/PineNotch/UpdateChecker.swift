@@ -593,9 +593,37 @@ final class UpdateChecker {
 
     /// 冷启动延迟单次检查（无周期轮询定时器，不影响 12fps 待机功耗）
     func scheduleStartupAutoCheck() {
+        scheduleDelayedAutoCheck(delaySeconds: startupDelaySeconds)
+    }
+
+    /// 系统唤醒后延迟单次检查（复用单次可取消任务合并连续唤醒事件，避开刚唤醒 Wi-Fi 未就绪瞬间，零额外 Timer）
+    func scheduleWakeAutoCheck(delaySeconds: TimeInterval? = nil) {
+        guard shouldRunAutoCheck() else { return }
+        scheduleDelayedAutoCheck(delaySeconds: delaySeconds ?? startupDelaySeconds)
+    }
+
+    func cancelScheduledCheck() {
+        startupTask?.cancel()
+        startupTask = nil
+    }
+
+    /// 系统唤醒后的节流检查入口（默认延迟 15 秒待网络就绪，单测可传 0 秒即时验证）
+    @discardableResult
+    func handleSystemWake(delaySeconds: TimeInterval = UpdateChecker.defaultStartupDelaySeconds) async -> UpdateCheckResult {
+        guard shouldRunAutoCheck() else { return .throttled }
+        let delay = max(0, delaySeconds)
+        if delay > 0 {
+            let ns = UInt64(delay * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return .throttled }
+        }
+        return await checkForUpdates(manual: false)
+    }
+
+    private func scheduleDelayedAutoCheck(delaySeconds: TimeInterval) {
         cancelScheduledCheck()
         guard autoCheckEnabledProvider() else { return }
-        let delay = startupDelaySeconds
+        let delay = max(0, delaySeconds)
         startupTask = Task { [weak self] in
             if delay > 0 {
                 let ns = UInt64(delay * 1_000_000_000)
@@ -604,17 +632,6 @@ final class UpdateChecker {
             guard !Task.isCancelled, let self else { return }
             _ = await self.checkForUpdates(manual: false)
         }
-    }
-
-    func cancelScheduledCheck() {
-        startupTask?.cancel()
-        startupTask = nil
-    }
-
-    /// 系统唤醒时顺手触发一次受 24h 冷却与开关保护的检查（面向常驻不重启用户，零额外 Timer）
-    @discardableResult
-    func handleSystemWake() async -> UpdateCheckResult {
-        await checkForUpdates(manual: false)
     }
 
     func shouldRunAutoCheck(now: Date? = nil) -> Bool {
