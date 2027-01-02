@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -227,6 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 struct PineNotchMain {
     static func main() {
+        // 全局忽略 SIGPIPE：防止 Unix socket (hook.sock) 或子进程 Pipe 对端超时断连时内核直接以信号 13 杀死整个进程
+        signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

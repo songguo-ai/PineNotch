@@ -142,6 +142,127 @@ enum OrcaBridge {
         let itemTitle: String
     }
 
+    struct UnifiedTabInfo: Equatable, Sendable {
+        let id: String
+        let entityId: String?
+        let contentType: String
+        let label: String
+        let groupId: String?
+        let isPinned: Bool
+    }
+
+    struct TabGroupInfo: Equatable, Sendable {
+        let id: String
+        let activeTabId: String?
+        let tabOrder: [String]
+    }
+
+    struct WorktreeTabSnapshot: Equatable, Sendable {
+        let worktreeId: String
+        let activeGroupId: String?
+        let activeTabType: String?
+        let groups: [TabGroupInfo]
+        let tabs: [UnifiedTabInfo]
+
+        func tab(forSessionId sid: String) -> UnifiedTabInfo? {
+            tabs.first { tab in
+                tab.entityId == sid || tab.id == "structured-agent-session-\(sid)"
+            }
+        }
+
+        func isTargetTabOpen(sessionId sid: String) -> Bool? {
+            guard !tabs.isEmpty else { return nil }
+            return tab(forSessionId: sid) != nil
+        }
+
+        func siblingLabels(excludingSessionId sid: String) -> [String] {
+            var out: [String] = []
+            for tab in tabs {
+                let isTarget = (tab.entityId == sid || tab.id == "structured-agent-session-\(sid)")
+                if isTarget { continue }
+                let trimmed = tab.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !out.contains(trimmed) {
+                    out.append(trimmed)
+                }
+            }
+            return out
+        }
+
+        func tabOrderIndex(forSessionId sid: String) -> Int? {
+            guard let targetTab = tab(forSessionId: sid) else { return nil }
+            let targetGroup = groups.first(where: { $0.id == targetTab.groupId }) ?? groups.first
+            return targetGroup?.tabOrder.firstIndex(of: targetTab.id)
+        }
+
+        func groupIndex(forSessionId sid: String) -> Int? {
+            guard let targetTab = tab(forSessionId: sid),
+                  let tgid = targetTab.groupId else { return nil }
+            return groups.firstIndex(where: { $0.id == tgid })
+        }
+
+        func hasDuplicateTabLabel(forSessionId sid: String) -> Bool {
+            guard let targetTab = tab(forSessionId: sid) else { return false }
+            let targetKey = OrcaBridge.compactTabMatchKey(targetTab.label)
+            guard !targetKey.isEmpty else { return false }
+            return tabs.contains { other in
+                other.id != targetTab.id && OrcaBridge.compactTabMatchKey(other.label) == targetKey
+            }
+        }
+
+        func isTargetInFocusedSplitGroup(sessionId sid: String) -> Bool {
+            guard groups.count > 1 else { return true }
+            guard let targetTab = tab(forSessionId: sid),
+                  let tgid = targetTab.groupId, !tgid.isEmpty else { return true }
+            if let activeGid = activeGroupId, !activeGid.isEmpty {
+                return tgid == activeGid
+            }
+            return true
+        }
+
+        func isTargetActiveInActiveGroup(sessionId sid: String) -> Bool {
+            if let tabType = activeTabType, !tabType.isEmpty, tabType != "agent-session" {
+                return false
+            }
+            guard let targetTab = tab(forSessionId: sid) else { return false }
+            let activeGroup: TabGroupInfo? = {
+                if let gid = activeGroupId, !gid.isEmpty {
+                    return groups.first(where: { $0.id == gid })
+                }
+                return groups.first
+            }()
+            guard let activeGroup else { return false }
+            if let tgid = targetTab.groupId, !tgid.isEmpty, tgid != activeGroup.id {
+                return false
+            }
+            return activeGroup.activeTabId == targetTab.id
+        }
+
+        func isSoleActiveAgentTab(sessionId sid: String) -> Bool {
+            if let tabType = activeTabType, !tabType.isEmpty, tabType != "agent-session" {
+                return false
+            }
+            guard groups.count <= 1,
+                  tabs.count == 1,
+                  let only = tabs.first,
+                  only.contentType == "agent-session" else {
+                return false
+            }
+            if only.entityId == sid || only.id == "structured-agent-session-\(sid)" {
+                if let activeId = groups.first?.activeTabId, !activeId.isEmpty, activeId != only.id {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    enum BotCLIOpenOutcome: Equatable, Sendable {
+        case focused
+        case notABot
+        case failed
+    }
+
     struct RateLimitsSnapshot: Sendable {
         let claude: [VendorQuotaItem]
         let antigravity: [VendorQuotaItem]
@@ -151,6 +272,9 @@ enum OrcaBridge {
     }
 
     private static let cacheLock = NSLock()
+    private static let jumpQueue = DispatchQueue(label: "ai.songguo.pinenotch.orca.jump", qos: .userInitiated)
+    private static let jumpGenerationLock = NSLock()
+    private static var jumpGeneration: UInt64 = 0
     private static var transcriptCache: [String: TranscriptSummary] = [:]
     private static var cachedAgents: [OrcaAgentRecord] = []
     private static var cachedAgentsAt: Date = .distantPast
@@ -170,8 +294,23 @@ enum OrcaBridge {
     private static var cachedBotCommentsAt: Date = .distantPast
     private static var cachedTabLabels: [String: String] = [:]
     private static var cachedTabLabelsAt: Date = .distantPast
+    private static var cachedHasMultiTabNonBotWorktree: Bool = false
+    private static var cachedHasMultiTabNonBotWorktreeAt: Date = .distantPast
     private static var cachedProfileDBPath: String?
     private static var cachedProfileDBPathAt: Date = .distantPast
+
+    private static func nextJumpGeneration() -> UInt64 {
+        jumpGenerationLock.lock()
+        defer { jumpGenerationLock.unlock() }
+        jumpGeneration &+= 1
+        return jumpGeneration
+    }
+
+    private static func isJumpCurrent(_ token: UInt64) -> Bool {
+        jumpGenerationLock.lock()
+        defer { jumpGenerationLock.unlock() }
+        return jumpGeneration == token
+    }
 
     private static var orcaSupportDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -953,7 +1092,7 @@ enum OrcaBridge {
         }
         cacheLock.unlock()
 
-        guard let data = runOrcaCLI(arguments: ["worktree", "ps", "--limit", "60", "--json"], timeout: 4.0),
+        guard let data = runOrcaCLI(arguments: ["worktree", "ps", "--limit", "200", "--json"], timeout: 4.5),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["ok"] as? Bool) == true,
               let result = root["result"] as? [String: Any],
@@ -1314,34 +1453,418 @@ enum OrcaBridge {
         proc.waitUntilExit()
     }
 
-    /// 通过 Orca 官方确定性控制面 `orca bot chats open <chat-id> --bot <name> --focus --json` 直达 Bot 主聊天/支线聊天：
-    /// - ~0.13-0.20s 确定性直达，完全免疫 Electron AXWebArea 休眠（ch=0）、隐藏侧边栏、任务/自动化/活动/编辑器全屏页、滚出视口与已关闭标签
-    /// - 若遇旧版 Orca 不支持或 Bot 名缓存滞后，调用方自动校准并无缝降级至加固版 AX 路由
-    private static func openBotChatViaCLI(sessionId: String, botName: String) -> Bool {
-        let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedBot = botName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedSid.isEmpty, !trimmedBot.isEmpty else { return false }
-        guard let data = runOrcaCLI(
-            arguments: ["bot", "chats", "open", trimmedSid, "--bot", trimmedBot, "--focus", "--json"],
-            timeout: 4.0
-        ),
-        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        (root["ok"] as? Bool) == true else {
-            return false
+    /// 净化 `orca` CLI 子进程环境变量：彻底剥离所有 `ORCA_*` / `ANTIGRAVITY_*` 会话身份、令牌与覆盖变量，
+    /// 防止已结束的 `structworker` / `ORCA_AGENT_SESSION_ID` / `ORCA_CLI_COMMAND` / 远程 `ORCA_ENVIRONMENT` 污染本地控制面。
+    static func sanitizedCLIEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var env: [String: String] = [:]
+        for (key, value) in base {
+            if key.hasPrefix("ANTIGRAVITY_") || key.hasPrefix("ORCA_") { continue }
+            env[key] = value
         }
-        if let result = root["result"] as? [String: Any] {
-            if let focused = result["focused"] as? Bool {
-                return focused
-            }
-            return result["chatId"] != nil || result["sessionId"] != nil
+        let extraPaths = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        if let existing = env["PATH"], !existing.isEmpty {
+            env["PATH"] = "\(extraPaths):\(existing)"
+        } else {
+            env["PATH"] = extraPaths
         }
-        return true
+        return env
     }
 
-    /// 检查非 Bot Worktree 在 `profile-state.db` 中是否仅有唯一标签且正是目标 `agent-session`（且非 editor/browser/terminal 激活态）
-    private static func isSoleActiveAgentTabInWorktree(worktreeId: String, sessionId: String) -> Bool {
-        guard let dbPath = resolveProfileStateDBPath(),
-              let db = openSQLiteReadOnly(dbPath) else { return false }
+    /// 归一化 Orca 顶栏 / 侧边栏标签文案（剥离中英文状态角标、关闭按钮后缀、主/支线说明与尾部相对时间）
+    static func normalizedTabTitle(_ raw: String) -> String {
+        var s = raw
+            .replacingOccurrences(of: "未读的智能体完成", with: "")
+            .replacingOccurrences(of: "完成 · 未读", with: "")
+            .replacingOccurrences(of: "需要你", with: "")
+            .replacingOccurrences(of: "需你拍板", with: "")
+            .replacingOccurrences(of: "工作中", with: "")
+            .replacingOccurrences(of: "失败", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let leadingBadges = ["Working ", "Failed ", "Unread ", "Needs you ", "Done "]
+        for badge in leadingBadges {
+            if s.lowercased().hasPrefix(badge.lowercased()) {
+                s = String(s.dropFirst(badge.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // 截断 Orca 顶栏 / 侧边栏附加的说明与关闭提示（含中英文）
+        let cutTokens = [
+            "关闭选项卡", "Close tab", "close tab",
+            ", 主聊天：", "，主聊天：", ", 主聊天:", ", Home:", ", Home：", ", home:",
+            ", 支线聊天：", "，支线聊天：", ", 支线聊天:", ", Side chat:", ", Side chat：", ", side chat:",
+            " · 支线聊天", "·支线聊天", " · Side chat", " · side chat",
+        ]
+        for token in cutTokens {
+            if let r = s.range(of: token, options: .caseInsensitive) {
+                s = String(s[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let sideRange = s.range(of: "支线聊天") {
+            s = String(s[..<sideRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 循环剥离尾部相对时间与实时状态（如 " · 现在" / " · 正在回复" / " · 10小时" / " · 1天" / " · 5m"）
+        while let dotRange = s.range(of: " · ", options: .backwards) {
+            let tail = String(s[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tailLower = tail.lowercased()
+            let isRelativeTimeOrStatus = tail == "现在" || tail == "正在回复" || tail == "工作中" || tail == "失败"
+                || tailLower == "just now" || tailLower == "replying" || tailLower == "working" || tailLower == "failed"
+                || tail.hasSuffix("分钟") || tail.hasSuffix("小时") || tail.hasSuffix("天") || tail.hasSuffix("秒")
+                || (tailLower.count >= 2 && tailLower.count <= 4
+                    && ["s", "m", "h", "d"].contains(String(tailLower.suffix(1)))
+                    && tailLower.dropLast().allSatisfy({ $0.isNumber }))
+            if isRelativeTimeOrStatus {
+                s = String(s[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+
+        while s.hasSuffix("...") { s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        while s.hasSuffix("…") { s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        let trimPunct = CharacterSet(charactersIn: ",，·•:： ")
+        s = s.trimmingCharacters(in: trimPunct)
+        return s.lowercased()
+    }
+
+    static func compactTabMatchKey(_ raw: String) -> String {
+        let norm = normalizedTabTitle(raw)
+        let stripped = norm.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && scalar != "·" && scalar != "•" && scalar != "　"
+                && scalar != "," && scalar != "，" && scalar != "…"
+        }
+        return String(String.UnicodeScalarView(stripped))
+    }
+
+    static func botCompactMatches(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let a = lhs, !a.isEmpty, let b = rhs, !b.isEmpty else { return false }
+        return a == b
+    }
+
+    /// 净化嵌入 Toast 引号中的动态标题，防止标题自带 `「`/`」` 破坏外层引号边界导致录屏脱敏漏网
+    static func sanitizeTitleForQuotedHint(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "「", with: "[")
+            .replacingOccurrences(of: "」", with: "]")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 精准为顶栏标签评分，并内建「同工作区兄弟标签防前缀碰撞守卫」：
+    /// 若某顶栏标签精确命中同工作区的另一兄弟标签（如 `Stage 2.5A` vs 目标 `Stage 2.5B`），直接归零拒绝误点。
+    static func scoreTopTabMatch(
+        rawLabel: String,
+        targetTitles: [String],
+        exactTargetLabel: String? = nil,
+        siblingLabels: [String] = [],
+        role: String = "AXButton",
+        width: CGFloat = 120,
+        subrole: String = ""
+    ) -> Int {
+        let norm = normalizedTabTitle(rawLabel)
+        let comp = compactTabMatchKey(rawLabel)
+        guard !comp.isEmpty || !norm.isEmpty else { return 0 }
+
+        func pairScore(targetNorm: String, targetComp: String) -> Int {
+            guard targetNorm.count >= 2 || targetComp.count >= 2 else { return 0 }
+            if comp == targetComp || norm == targetNorm {
+                return 100
+            }
+            if targetComp.count >= 4 && (comp.contains(targetComp) || (comp.count >= 4 && targetComp.contains(comp))) {
+                return 82
+            }
+            if targetComp.count >= 10 && comp.count >= 10 {
+                let prefixLen = min(14, min(targetComp.count, comp.count))
+                if comp.prefix(prefixLen) == targetComp.prefix(prefixLen) {
+                    return 80
+                }
+            }
+            if targetNorm.count >= 4 && (norm.contains(targetNorm) || (norm.count >= 4 && targetNorm.contains(norm))) {
+                return 78
+            }
+            return 0
+        }
+
+        let exactNorm = exactTargetLabel.map { normalizedTabTitle($0) }
+        let exactComp = exactTargetLabel.map { compactTabMatchKey($0) }
+        var baseScore = 0
+        var matchedExactLabel = false
+        if let en = exactNorm, let ec = exactComp {
+            let s = pairScore(targetNorm: en, targetComp: ec)
+            if s == 100 { matchedExactLabel = true }
+            baseScore = max(baseScore, s)
+        }
+        for rawTarget in targetTitles {
+            let s = pairScore(targetNorm: normalizedTabTitle(rawTarget), targetComp: compactTabMatchKey(rawTarget))
+            baseScore = max(baseScore, s)
+        }
+        guard baseScore > 0 else { return 0 }
+
+        // 兄弟标签防串台：当前标签未能精确匹配目标，但却精确匹配同工作区另一个兄弟标签 → 坚决拒绝！
+        if baseScore < 100 && !siblingLabels.isEmpty {
+            for sibling in siblingLabels {
+                let sibComp = compactTabMatchKey(sibling)
+                let sibNorm = normalizedTabTitle(sibling)
+                guard !sibComp.isEmpty else { continue }
+                if let ec = exactComp, !ec.isEmpty, sibComp == ec { continue }
+                if comp == sibComp || norm == sibNorm {
+                    return 0
+                }
+            }
+        }
+
+        var total = baseScore
+        if matchedExactLabel { total += 20 }
+        if role == "AXButton" { total += 30 }
+        if width > 0 && width <= 380 { total += 10 }
+        if subrole.lowercased().contains("sortable") { total += 5 }
+        return total
+    }
+
+    /// 确定性解析 Bot 名称（用于 `orca bot chats open --bot <name>`）：绝不把支线话题标题当成 `--bot` 参数
+    static func resolveBotNameForActivation(
+        explicitBotName: String?,
+        metaBotName: String?,
+        recordWorkspace: String?,
+        trimmedTitle: String,
+        isBotHome: Bool
+    ) -> String? {
+        for cand in [explicitBotName, metaBotName, recordWorkspace] {
+            if let s = cand?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        if isBotHome {
+            let stripped = trimmedTitle
+                .replacingOccurrences(of: " · 主聊天", with: "")
+                .replacingOccurrences(of: "·主聊天", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { return stripped }
+        }
+        return nil
+    }
+
+    /// 识别 Orca 侧边栏单个 Bot 的折叠/展开按钮（兼容旧版 `group/bot-row` 与 Orca 1.4.326 新版 `14x20` 扁平 flex-col 结构，同时严格排除支线聊天的子工作者折叠按钮）
+    static func parseBotHeaderToggleButton(
+        rawLabel: String,
+        role: String,
+        frameWidth: CGFloat,
+        parentClasses: [String],
+        ancestorHasBotChat: Bool,
+        knownBotCompactNames: Set<String>,
+        lastSeenBotChatCompact: String?
+    ) -> (isCollapsed: Bool, sectionName: String)? {
+        guard role == "AXButton", !ancestorHasBotChat else { return nil }
+        let lowerRaw = rawLabel.lowercased()
+        let rest: String
+        let collapsedByLabel: Bool
+        if lowerRaw.hasPrefix("折叠 ") {
+            rest = String(rawLabel.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            collapsedByLabel = false
+        } else if lowerRaw.hasPrefix("展开 ") {
+            rest = String(rawLabel.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            collapsedByLabel = true
+        } else if lowerRaw.hasPrefix("collapse ") {
+            rest = String(rawLabel.dropFirst(9)).trimmingCharacters(in: .whitespacesAndNewlines)
+            collapsedByLabel = false
+        } else if lowerRaw.hasPrefix("expand ") {
+            rest = String(rawLabel.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            collapsedByLabel = true
+        } else {
+            return nil
+        }
+
+        let lowerRest = rest.lowercased()
+        if rest.isEmpty || lowerRest.hasPrefix("bots") || lowerRest.hasPrefix("项目")
+            || lowerRest.hasPrefix("projects") || lowerRest == "主聊天" || lowerRest == "home"
+            || lowerRest.hasPrefix("所有") || lowerRest.hasPrefix("all") {
+            return nil
+        }
+
+        let restComp = compactTabMatchKey(rest)
+        let matchesKnownBot = !restComp.isEmpty && knownBotCompactNames.contains { botCompactMatches($0, restComp) }
+        let matchesLegacyRow = parentClasses.contains("group/bot-row")
+            || parentClasses.contains("@container/bot-row")
+            || (parentClasses.isEmpty && frameWidth >= 32)
+        let matchesRecentChatTopic = (lastSeenBotChatCompact != nil && botCompactMatches(lastSeenBotChatCompact, restComp))
+        let matchesModernHeaderContainer = !matchesRecentChatTopic
+            && (parentClasses.contains("flex-col") || parentClasses.contains("justify-center"))
+            && frameWidth > 0 && frameWidth <= 28
+
+        guard matchesKnownBot || matchesLegacyRow || matchesModernHeaderContainer else { return nil }
+        return (collapsedByLabel, rest)
+    }
+
+    /// 仅精准拦截系统功能/危险控件（含关闭、重命名、滚页、拆分与工作区菜单），绝不误杀以「关闭/删除」开头的真实用户聊天标题
+    static func isUnsafeOrcaActionLabel(
+        _ label: String,
+        role: String = "",
+        frame: CGRect = .zero,
+        domClasses: [String] = []
+    ) -> Bool {
+        if role == "AXPopUpButton" { return true }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        let lower = trimmed.lowercased()
+        let blockedPrefixes = [
+            "关闭选项卡", "close tab",
+            "重命名选项卡", "rename tab",
+            "折叠窗格", "collapse pane",
+            "静音", "取消静音", "mute", "unmute",
+            "向左滚动标签页", "向右滚动标签页",
+            "scroll tabs left", "scroll tabs right",
+            "聊天操作", "chat actions",
+            "窗格操作", "pane actions",
+            "bot 选项", "bot options",
+            "工作区选项", "workspace options",
+            "新标签页", "new tab",
+            "新建 bot", "新工作区", "new workspace",
+            "折叠所有", "collapse all", "展开所有", "expand all",
+            "标为未读", "mark as unread", "标为已读", "mark as read",
+            "搜索 bots", "search bots",
+            "切换右侧边栏", "toggle right sidebar",
+            "隐藏导航栏", "hide navigation",
+            "交接给智能体", "向右拆分", "split right", "向下拆分", "split down",
+            "移除工作区", "删除工作区", "remove workspace", "delete workspace",
+        ]
+        if blockedPrefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        if trimmed.contains("的项目操作") { return true }
+        if trimmed.hasPrefix("为 ") && trimmed.contains("创建") { return true }
+        if role == "AXButton" && frame.width > 0 && frame.width < 26
+            && (trimmed.contains("关闭") || lower.contains("close") || domClasses.contains("z-10")) {
+            return true
+        }
+        return false
+    }
+
+    /// 零防抖判断 DOM 类名/选中态是否表示「当前聚焦窗格中的活跃标签或侧栏项」：
+    /// 严格只做整 token 匹配，绝不把所有激活标签都自带的 Tailwind 变体 `[[data-unfocused-split-group]_&]:bg-pill-active-bg-unfocused-group` 误判为非焦点！
+    static func isVisuallyActiveClasses(
+        _ classes: [String],
+        axSelected: Bool = false,
+        inUnfocusedSplitGroup: Bool = false
+    ) -> Bool {
+        guard !inUnfocusedSplitGroup else { return false }
+        let bareActiveClasses: Set<String> = [
+            "bg-pill-active-bg",
+            "text-tab-active-foreground",
+            "bg-sidebar-accent",
+            "bg-worktree-sidebar-foreground/10",
+        ]
+        if classes.contains(where: { bareActiveClasses.contains($0) }) {
+            return true
+        }
+        return axSelected
+    }
+
+    /// 严格确认跳转落位：仅在 `profile-state.db` 或聚焦窗格 DOM 活跃态实际翻转后才算成功，绝不允许「AXPress 返回 .success 但页面原地不动」假成功；
+    /// 当同工作区存在重名兄弟标签时，仅信任 DB 确认，避免点中错误的同名标签。
+    static func isJumpConfirmationSatisfied(
+        dbMatched: Bool,
+        visuallyActive: Bool,
+        requireDBConfirmation: Bool = false
+    ) -> Bool {
+        if requireDBConfirmation {
+            return dbMatched
+        }
+        return dbMatched || visuallyActive
+    }
+
+    /// 区分 Orca 顶栏标签容器类型：固定区（`@container/pinned-home`）独立于横向滚动条带（`terminal-tab-strip`），
+    /// 绝不把固定标签（Bot 主聊天或非 Bot 用户固定标签）误归进滚动区导致安全点击坐标被裁切或误点滚页按钮。
+    enum TabContainerKind: Equatable {
+        case pinnedSlot
+        case scrollableStrip
+        case other
+    }
+
+    static func classifyTabContainer(domClasses: [String]) -> TabContainerKind {
+        if domClasses.contains("@container/pinned-home") {
+            return .pinnedSlot
+        }
+        if domClasses.contains("terminal-tab-strip") {
+            return .scrollableStrip
+        }
+        return .other
+    }
+
+    /// 在多候选顶栏标签中挑选最精准的目标（纯传递排序：匹配档位优先，同档位内按分屏组号与 `tabOrderIndex` 消歧，
+    /// 避免 DB 组序与 AX 渲染序差异时低分前缀候选反压高分精确命中，同时允许溢出窄标签凭组号/序号胜出）。
+    static func selectBestTopTabIndex(
+        candidates: [(score: Int, groupIndex: Int, orderInGroup: Int)],
+        preferredGroupIndex: Int?,
+        preferredOrderInGroup: Int?
+    ) -> Int? {
+        guard !candidates.isEmpty else { return nil }
+        func scoreTier(_ score: Int) -> Int {
+            // 与 scoreTopTabMatch 真实区间严格对齐：
+            // 精确 exactTargetLabel(150..165) > 精确 targetTitles(130..145) > 弱部分 AXButton(108..127) > 非按钮(80..107)
+            if score >= 150 { return 4 }
+            if score >= 130 { return 3 }
+            if score >= 108 { return 2 }
+            if score >= 80 { return 1 }
+            return 0
+        }
+        return candidates.indices.max { lhsIdx, rhsIdx in
+            let lhs = candidates[lhsIdx]
+            let rhs = candidates[rhsIdx]
+            let lTier = scoreTier(lhs.score)
+            let rTier = scoreTier(rhs.score)
+            if lTier != rTier {
+                return lTier < rTier
+            }
+            if let pg = preferredGroupIndex {
+                let lGroupHit = (lhs.groupIndex == pg)
+                let rGroupHit = (rhs.groupIndex == pg)
+                if lGroupHit != rGroupHit { return !lGroupHit }
+            }
+            if let po = preferredOrderInGroup {
+                let lDist = abs(lhs.orderInGroup - po)
+                let rDist = abs(rhs.orderInGroup - po)
+                if lDist != rDist { return lDist > rDist }
+            }
+            if lhs.score != rhs.score {
+                return lhs.score < rhs.score
+            }
+            return lhsIdx > rhsIdx
+        }
+    }
+
+    /// 计算顶栏标签按钮的安全点击坐标（严格约束在可见条带内、落在标签左侧安全区并避开右侧 `16x16` 关闭选项卡 `×` 按钮；
+    /// 若标签仍被横向裁切过窄或无法安全避开关闭按钮则返回 `nil`，绝不盲点误关标签）
+    static func safeTabClickPoint(
+        for frame: CGRect,
+        closeButtonFrame: CGRect? = nil,
+        stripBounds: CGRect? = nil
+    ) -> CGPoint? {
+        let visible: CGRect = {
+            if let strip = stripBounds, strip.width > 0, strip.height > 0 {
+                return frame.intersection(strip.insetBy(dx: 1, dy: 0))
+            }
+            return frame
+        }()
+        guard !visible.isNull, visible.width >= 24, visible.height >= 12 else { return nil }
+        let minSafeX = visible.minX + 4
+        let clickX: CGFloat
+        if let cf = closeButtonFrame, cf.width > 0 {
+            let rightLimit = min(visible.maxX - 4, cf.minX - 4)
+            guard rightLimit >= minSafeX + 2 else { return nil }
+            clickX = min(visible.minX + min(22, visible.width * 0.30), rightLimit)
+        } else {
+            guard visible.width >= 36 else { return nil }
+            let rightLimit = visible.maxX - 24
+            guard rightLimit >= minSafeX else { return nil }
+            clickX = min(visible.minX + min(18, visible.width * 0.25), rightLimit)
+        }
+        return CGPoint(x: clickX, y: visible.midY)
+    }
+
+    /// 0.3ms 只读 SQLite 获取指定工作区的完整标签快照（`unifiedTabs` + `tabGroups` + `activeGroupId` + `activeTabType`）
+    static func readWorktreeTabSnapshot(worktreeId: String) -> WorktreeTabSnapshot? {
+        guard !worktreeId.isEmpty,
+              let dbPath = resolveProfileStateDBPath(),
+              let db = openSQLiteReadOnly(dbPath) else { return nil }
         defer { sqlite3_close(db) }
 
         func queryPart(_ key: String) -> String? {
@@ -1358,34 +1881,246 @@ enum OrcaBridge {
             return nil
         }
 
-        if let rawType = queryPart("activeTabTypeByWorktree"),
-           let data = rawType.data(using: .utf8),
-           let tabType = try? JSONDecoder().decode(String.self, from: data),
-           !tabType.isEmpty, tabType != "agent-session" {
-            return false
+        func decodeString(_ raw: String?) -> String? {
+            guard let raw, !raw.isEmpty, raw != "null", let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(String.self, from: data)
         }
-        guard let rawTabs = queryPart("unifiedTabs"),
-              let data = rawTabs.data(using: .utf8),
-              let tabs = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              tabs.count == 1,
-              let only = tabs.first,
-              (only["contentType"] as? String) == "agent-session" else {
-            return false
+
+        let activeGroupId = decodeString(queryPart("activeGroupIdByWorktree"))
+        let activeTabType = decodeString(queryPart("activeTabTypeByWorktree"))
+
+        var groups: [TabGroupInfo] = []
+        if let rawGroups = queryPart("tabGroups"),
+           let data = rawGroups.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for g in arr {
+                guard let gid = g["id"] as? String, !gid.isEmpty else { continue }
+                let activeTab = g["activeTabId"] as? String
+                let order = (g["tabOrder"] as? [String]) ?? []
+                groups.append(TabGroupInfo(id: gid, activeTabId: activeTab, tabOrder: order))
+            }
         }
-        if let entityId = only["entityId"] as? String, entityId == sessionId {
-            return true
+
+        var tabs: [UnifiedTabInfo] = []
+        if let rawTabs = queryPart("unifiedTabs"),
+           let data = rawTabs.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for t in arr {
+                guard let tid = t["id"] as? String, !tid.isEmpty else { continue }
+                let contentType = (t["contentType"] as? String) ?? ""
+                let entityId = t["entityId"] as? String
+                let custom = (t["customLabel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (t["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let bestLabel = (custom?.isEmpty == false ? custom! : (label ?? ""))
+                let groupId = t["groupId"] as? String
+                let isPinned = (t["isPinned"] as? Bool) == true
+                tabs.append(UnifiedTabInfo(
+                    id: tid,
+                    entityId: entityId,
+                    contentType: contentType,
+                    label: bestLabel,
+                    groupId: groupId,
+                    isPinned: isPinned
+                ))
+            }
         }
-        if let tid = only["id"] as? String, tid == "structured-agent-session-\(sessionId)" {
-            return true
-        }
-        return false
+
+        return WorktreeTabSnapshot(
+            worktreeId: worktreeId,
+            activeGroupId: activeGroupId,
+            activeTabType: activeTabType,
+            groups: groups,
+            tabs: tabs
+        )
     }
 
-    /// 精准切到 Orca 对应工作区 AND 目标具体 Chat Tab（同时支持多 Tab Worktree 与 Bots 主/支线聊天）
-    /// 三层确定性防线：
-    /// 1) Bot 优先走官方 `orca bot chats open <sid> --bot <name> --focus`；非 Bot Git Worktree 始终执行 `orca worktree activate`（强制退出任务/自动化页，绝不盲信延迟 DB 短路）
-    /// 2) Electron `AXWebArea` 休眠（ch=0）脉冲自愈 + `AXStandardWindow` 主窗锁定
-    /// 3) 加固版语义 DOM 容器 DFS 扫描与多 Tab 精准切换
+    /// 后台检测 Orca 当前活跃非 Bot 工作区中是否存在多聊天标签页（仅在后台采集线程调用，5s 缓存，不把已失效工作树或纯浏览器页算作多标签）
+    static func hasMultiTabNonBotWorktree(activeWorktreeIds: Set<String>? = nil) -> Bool {
+        guard isOrcaRunning() else { return false }
+        cacheLock.lock()
+        if Date().timeIntervalSince(cachedHasMultiTabNonBotWorktreeAt) < 5.0 {
+            let v = cachedHasMultiTabNonBotWorktree
+            cacheLock.unlock()
+            return v
+        }
+        if let explicitWts = activeWorktreeIds, explicitWts.isEmpty {
+            cachedHasMultiTabNonBotWorktree = false
+            cachedHasMultiTabNonBotWorktreeAt = Date()
+            cacheLock.unlock()
+            return false
+        }
+        let knownActiveWts: Set<String> = activeWorktreeIds ?? Set(cachedAgents.compactMap { $0.isBot ? nil : $0.worktreeId })
+        cacheLock.unlock()
+
+        guard let dbPath = resolveProfileStateDBPath(),
+              let db = openSQLiteReadOnly(dbPath) else { return false }
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT part_key, payload FROM profile_state_document_parts WHERE domain='workspaceSession' AND part_key LIKE '[\"unifiedTabs\",%'"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+
+        var found = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let keyPtr = sqlite3_column_text(stmt, 0),
+               let valPtr = sqlite3_column_text(stmt, 1) {
+                let keyRaw = String(cString: keyPtr)
+                if keyRaw.contains("\"folder:") { continue }
+                if !knownActiveWts.isEmpty,
+                   let keyData = keyRaw.data(using: .utf8),
+                   let keyArr = try? JSONSerialization.jsonObject(with: keyData) as? [String],
+                   keyArr.count >= 2,
+                   !knownActiveWts.contains(keyArr[1]) {
+                    continue
+                }
+                let valRaw = String(cString: valPtr)
+                if let data = valRaw.data(using: .utf8),
+                   let tabs = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    let agentTabCount = tabs.filter { ($0["contentType"] as? String) == "agent-session" }.count
+                    if agentTabCount >= 2 {
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        cacheLock.lock()
+        cachedHasMultiTabNonBotWorktree = found
+        cachedHasMultiTabNonBotWorktreeAt = Date()
+        cacheLock.unlock()
+        return found
+    }
+
+    /// 通过 Orca 官方确定性控制面 `orca bot chats open <chat-id> --bot <name> --focus --json` 直达 Bot 主聊天/支线聊天：
+    /// - ~0.13-0.20s 确定性直达，完全免疫 Electron AXWebArea 休眠（ch=0）、隐藏侧边栏、任务/自动化/活动/编辑器全屏页、滚出视口与已关闭标签
+    /// - 若遇普通 `folder:` 非 Bot 工作区（报错 `No bot named`），显式返回 `.notABot` 让调用方无缝走项目侧栏兜底
+    private static func openBotChatViaCLI(sessionId: String, botName: String) -> BotCLIOpenOutcome {
+        let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBot = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSid.isEmpty, !trimmedBot.isEmpty else { return .failed }
+        guard let data = runOrcaCLI(
+            arguments: ["bot", "chats", "open", trimmedSid, "--bot", trimmedBot, "--focus", "--json"],
+            timeout: 4.5
+        ),
+        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failed
+        }
+        if (root["ok"] as? Bool) == true {
+            if let result = root["result"] as? [String: Any] {
+                if let focused = result["focused"] as? Bool {
+                    return focused ? .focused : .failed
+                }
+                return (result["chatId"] != nil || result["sessionId"] != nil) ? .focused : .failed
+            }
+            return .focused
+        }
+        if let err = root["error"] as? [String: Any],
+           let msg = err["message"] as? String,
+           msg.lowercased().contains("no bot named") {
+            return .notABot
+        }
+        return .failed
+    }
+
+    /// 检查非 Bot Worktree 在 `profile-state.db` 中是否仅有唯一标签且正是目标 `agent-session`（且非 editor/browser/terminal 激活态与非分屏态）
+    private static func isSoleActiveAgentTabInWorktree(worktreeId: String, sessionId: String) -> Bool {
+        guard let snapshot = readWorktreeTabSnapshot(worktreeId: worktreeId) else { return false }
+        return snapshot.isSoleActiveAgentTab(sessionId: sessionId)
+    }
+
+    /// 读取 Orca 顶栏所有标签组中当前活跃的标签标题（仅扫顶栏 60px 条带，跳过正文与右侧栏，兼容分屏）
+    private static func readLiveActiveTopTabTitlesViaAX() -> [String] {
+        guard AXIsProcessTrusted(),
+              let orcaApp = NSWorkspace.shared.runningApplications.first(where: {
+                  $0.bundleIdentifier == bundleIdentifier && !$0.isTerminated
+              }) else { return [] }
+        let appEl = AXUIElementCreateApplication(orcaApp.processIdentifier)
+        guard let win = resolveOrcaMainWindow(appEl: appEl) else { return [] }
+
+        func quickFrame(_ el: AXUIElement) -> CGRect {
+            var p: CFTypeRef?; var s: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &p)
+            AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &s)
+            var pt = CGPoint.zero; var sz = CGSize.zero
+            if let p, CFGetTypeID(p) == AXValueGetTypeID() { AXValueGetValue(p as! AXValue, .cgPoint, &pt) }
+            if let s, CFGetTypeID(s) == AXValueGetTypeID() { AXValueGetValue(s as! AXValue, .cgSize, &sz) }
+            return CGRect(origin: pt, size: sz)
+        }
+
+        var stack: [(AXUIElement, CGFloat?)] = [(win, nil)]
+        var visited = 0
+        var activeTitles: [String] = []
+        while let (el, tabGroupMinY) = stack.popLast(), visited < 900 {
+            visited += 1
+            var rRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &rRef) == .success ? rRef as? String : nil) ?? ""
+            var cRef: CFTypeRef?
+            let cls = (AXUIElementCopyAttributeValue(el, "AXDOMClassList" as CFString, &cRef) == .success ? cRef as? [String] : nil) ?? []
+            var tRef: CFTypeRef?
+            let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tRef) == .success ? tRef as? String : nil) ?? ""
+
+            if title == "对话" || title.lowercased() == "conversation" { continue }
+            var domIdRef: CFTypeRef?
+            let domId = (AXUIElementCopyAttributeValue(el, "AXDOMIdentifier" as CFString, &domIdRef) == .success ? domIdRef as? String : nil) ?? ""
+            if domId == "workspace-list-region" || cls.contains("bot-sidebar-scrollbar") { continue }
+
+            var nextMinY = tabGroupMinY
+            if cls.contains("group/tab-group") {
+                nextMinY = quickFrame(el).minY
+            } else if let tgY = nextMinY {
+                let f = quickFrame(el)
+                if f.minY > tgY + 60 { continue }
+                if role == "AXButton" && isVisuallyActiveClasses(cls, axSelected: false, inUnfocusedSplitGroup: false) && !title.isEmpty {
+                    activeTitles.append(title)
+                }
+            }
+            var chRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &chRef) == .success,
+               let cs = chRef as? [AXUIElement], !cs.isEmpty {
+                for c in cs.reversed() { stack.append((c, nextMinY)) }
+            }
+        }
+        return activeTitles
+    }
+
+    /// 核验 `orca bot chats open --focus` 是否真实切换到了目标标签（兼容分屏多活跃标签；未授权 AX 或未读到顶栏时直接信任 CLI 返回）
+    static func didBotCLISwitchStallOnDifferentTab(
+        activeTopTabTitles: [String],
+        targetTitles: [String],
+        isBotHome: Bool,
+        dbMatchedTarget: Bool
+    ) -> Bool {
+        if dbMatchedTarget { return false }
+        let nonEmpty = activeTopTabTitles
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return false }
+        for activeTitle in nonEmpty {
+            let activeComp = compactTabMatchKey(activeTitle)
+            if isBotHome && (activeComp == "主聊天" || activeComp == "home" || activeComp == "homechat") {
+                return false
+            }
+            let score = scoreTopTabMatch(
+                rawLabel: activeTitle,
+                targetTitles: targetTitles,
+                exactTargetLabel: targetTitles.first,
+                siblingLabels: [],
+                role: "AXButton",
+                width: 120,
+                subrole: ""
+            )
+            if score > 0 { return false }
+        }
+        return true
+    }
+
+    /// 精准切到 Orca 对应工作区 AND 目标具体 Chat Tab（同时支持多 Tab Worktree、Bot 主/支线聊天与 Bot 嵌套子工作树）
+    /// 四层确定性防线：
+    /// 1) 串行跳转队列 + 代际取消令牌，消除连点互抢；纯净环境调用官方 CLI（剥离历史 `ORCA_*`/`ANTIGRAVITY_*` 污染）
+    /// 2) Bot 优先走官方 `orca bot chats open <sid> --bot <name> --focus`；非 Bot Git Worktree 始终执行 `orca worktree activate`
+    /// 3) `profile-state.db` 完整标签快照（兄弟标签防前缀串台 + 已关标签诚实提示）+ 缺辅助功能权限显式提示（绝不静默假成功）
+    /// 4) 加固版语义 DOM 容器 DFS 扫描 + 溢出标签自动横滚 + 零假成功确认 + `SortableTab` 安全左区指针点击兜底
     static func activateSession(
         worktreeId: String?,
         orcaSessionId: String?,
@@ -1396,53 +2131,123 @@ enum OrcaBridge {
         isBotHome: Bool = false,
         completion: (@Sendable (Bool, String?) -> Void)? = nil
     ) {
-        DispatchQueue.global(qos: .userInitiated).async {
+        let myGen = nextJumpGeneration()
+        jumpQueue.async {
+            guard isJumpCurrent(myGen) else { return }
+
             let initialFocus = readLiveFocusFromProfileDB()
             let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialWtMeta = orcaSessionId.flatMap { worktreeAgentMeta(for: $0) }
-            var resolvedBotName: String? = (botName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? botName?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
-                ?? initialWtMeta?.botName
+            let cachedRecordWorkspace: String? = {
+                guard let sid = orcaSessionId else { return nil }
+                cacheLock.lock()
+                defer { cacheLock.unlock() }
+                return cachedAgents.first(where: { $0.orcaSessionId == sid })?.workspace
+            }()
+
+            let homeTokens: Set<String> = ["home", "home chat", "主聊天"]
+            let preEffectiveIsBotHome: Bool = isBotHome || (isBot && (
+                trimmedTitle.hasSuffix(" · 主聊天")
+                || trimmedTitle.hasSuffix("·主聊天")
+                || [tabLabel, initialWtMeta?.topicTitle]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .contains(where: { homeTokens.contains($0) })
+            ))
+
+            var resolvedBotName: String? = isBot ? resolveBotNameForActivation(
+                explicitBotName: botName,
+                metaBotName: initialWtMeta?.botName,
+                recordWorkspace: cachedRecordWorkspace,
+                trimmedTitle: trimmedTitle,
+                isBotHome: preEffectiveIsBotHome
+            ) : nil
+            var treatAsNonBotFolder = false
 
             // 1. Bot 通道：优先通过官方控制面 `orca bot chats open --focus` 0.15s 确定性直达
             //    绝不用 `initialFocus == orcaSessionId` 提前短路（停在任务/自动化/活动/编辑器页或 1s DB 防抖期内会造成原地卡死假成功！）
             if isBot, let sid = orcaSessionId, !sid.isEmpty {
                 if resolvedBotName == nil {
                     _ = activeWorktreeState(force: true)
-                    resolvedBotName = worktreeAgentMeta(for: sid)?.botName
-                        ?? trimmedTitle.replacingOccurrences(of: " · 主聊天", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let refreshedRecordWs = listAgents().first(where: { $0.orcaSessionId == sid })?.workspace
+                    resolvedBotName = resolveBotNameForActivation(
+                        explicitBotName: botName,
+                        metaBotName: worktreeAgentMeta(for: sid)?.botName,
+                        recordWorkspace: refreshedRecordWs,
+                        trimmedTitle: trimmedTitle,
+                        isBotHome: preEffectiveIsBotHome
+                    )
                 }
                 if let bn = resolvedBotName, !bn.isEmpty {
-                    var cliOpened = openBotChatViaCLI(sessionId: sid, botName: bn)
-                    if !cliOpened {
+                    guard isJumpCurrent(myGen) else { return }
+                    var cliOutcome = openBotChatViaCLI(sessionId: sid, botName: bn)
+                    if cliOutcome != .focused {
+                        guard isJumpCurrent(myGen) else { return }
                         // 若 Bot 曾改名导致缓存滞后，强制拉新一次 worktree 元数据再补发
                         _ = activeWorktreeState(force: true)
                         if let freshBotName = worktreeAgentMeta(for: sid)?.botName,
                            !freshBotName.isEmpty, freshBotName != bn {
                             resolvedBotName = freshBotName
-                            cliOpened = openBotChatViaCLI(sessionId: sid, botName: freshBotName)
+                            guard isJumpCurrent(myGen) else { return }
+                            cliOutcome = openBotChatViaCLI(sessionId: sid, botName: freshBotName)
                         }
                     }
-                    if cliOpened {
+                    guard isJumpCurrent(myGen) else { return }
+                    if cliOutcome == .focused {
                         bringOrcaToFront()
-                        invalidateActiveWorktreeCache()
-                        completion?(true, nil)
-                        return
+                        // 若已获辅助功能权限，核验最多 ~600ms 防止 Orca 异步开标签分支偶发失败导致原地卡死；若确已到位或未授权则直接快速结束
+                        var cliStalledOnWrongTab = false
+                        if AXIsProcessTrusted() {
+                            let verifyTargets = [tabLabel, initialWtMeta?.topicTitle, trimmedTitle].compactMap { $0 }
+                            for _ in 0..<10 {
+                                Thread.sleep(forTimeInterval: 0.06)
+                                guard isJumpCurrent(myGen) else { return }
+                                let dbMatched = (readLiveFocusFromProfileDB()?.activeOrcaSessionId == sid)
+                                if dbMatched {
+                                    cliStalledOnWrongTab = false
+                                    break
+                                }
+                                let liveActiveTitles = readLiveActiveTopTabTitlesViaAX()
+                                if !didBotCLISwitchStallOnDifferentTab(
+                                    activeTopTabTitles: liveActiveTitles,
+                                    targetTitles: verifyTargets,
+                                    isBotHome: preEffectiveIsBotHome,
+                                    dbMatchedTarget: false
+                                ) {
+                                    cliStalledOnWrongTab = false
+                                    break
+                                }
+                                cliStalledOnWrongTab = true
+                            }
+                        }
+                        if !cliStalledOnWrongTab {
+                            invalidateActiveWorktreeCache()
+                            completion?(true, nil)
+                            return
+                        }
+                    }
+                    if cliOutcome == .notABot {
+                        treatAsNonBotFolder = true
                     }
                 }
             }
 
+            let effectiveIsBot = isBot && !treatAsNonBotFolder
+
             // 2. 非 Bot Git Worktree 通道：无条件执行 `orca worktree activate`（仅 ~0.13s），确保强制退出「任务/自动化」页并激活目标工作区
             var cliWorktreeActivated = false
-            if !isBot, let wt = worktreeId, !wt.isEmpty, !wt.hasPrefix("folder:") {
+            if !effectiveIsBot, let wt = worktreeId, !wt.isEmpty, !wt.hasPrefix("folder:") {
+                guard isJumpCurrent(myGen) else { return }
                 let selector: String = wt.contains("::/") ? "id:\(wt)" : (wt.hasPrefix("/") ? "path:\(wt)" : wt)
                 if let data = runOrcaCLI(arguments: ["worktree", "activate", "--worktree", selector, "--json"], timeout: 3.5),
                    let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    (root["ok"] as? Bool) == true {
                     cliWorktreeActivated = true
                 }
+                guard isJumpCurrent(myGen) else { return }
                 if initialFocus?.activeWorktreeId != wt {
                     for _ in 0..<8 {
                         Thread.sleep(forTimeInterval: 0.05)
+                        guard isJumpCurrent(myGen) else { return }
                         if readLiveFocusFromProfileDB()?.activeWorktreeId == wt { break }
                     }
                 }
@@ -1450,34 +2255,63 @@ enum OrcaBridge {
 
             // 3. 把 Orca 拉至前台
             bringOrcaToFront()
+            guard isJumpCurrent(myGen) else { return }
 
-            // 若是非 Bot Worktree 且 CLI 已确认激活，且无具体子 Tab 诉求或该工作区仅有唯一活跃的此聊天 Tab，直接确定性完成（免疫 AXWebArea ch=0）
-            if !isBot, cliWorktreeActivated, let wt = worktreeId, !wt.isEmpty {
+            let wtSnapshot = worktreeId.flatMap { readWorktreeTabSnapshot(worktreeId: $0) }
+
+            // 若是非 Bot Worktree 且 CLI 已确认激活，且无具体子 Tab 诉求、或是唯一标签、或目标标签本就是该工作区当前激活标签页，直接确定性完成（免疫 AXWebArea ch=0 且无需辅助功能权限！）
+            if !effectiveIsBot, cliWorktreeActivated, let wt = worktreeId, !wt.isEmpty {
                 if orcaSessionId == nil {
                     invalidateActiveWorktreeCache()
                     completion?(true, nil)
                     return
                 }
-                if let sid = orcaSessionId, !sid.isEmpty,
-                   isSoleActiveAgentTabInWorktree(worktreeId: wt, sessionId: sid) {
-                    invalidateActiveWorktreeCache()
-                    completion?(true, nil)
-                    return
+                if let sid = orcaSessionId, !sid.isEmpty {
+                    // 单标签工作区无任何其它标签，CLI 激活即确定性到位；
+                    // 多标签工作区仅在未授辅助功能权限时借 DB 当前活跃标签短路，已授权时交由实盘 AX 视觉态确认（免疫 Orca ~1s DB 写入防抖）
+                    let dbActiveShortcutAllowed = !AXIsProcessTrusted()
+                    let isSoleTab = wtSnapshot?.isSoleActiveAgentTab(sessionId: sid)
+                        ?? isSoleActiveAgentTabInWorktree(worktreeId: wt, sessionId: sid)
+                    if isSoleTab
+                        || (dbActiveShortcutAllowed && wtSnapshot?.isTargetActiveInActiveGroup(sessionId: sid) == true) {
+                        invalidateActiveWorktreeCache()
+                        completion?(true, nil)
+                        return
+                    }
+                    // 目标标签页在 DB 快照中已明确关闭：切回目标工作区后直接诚实提示，绝不继续扫描顶栏误点同名兄弟标签
+                    if wtSnapshot?.isTargetTabOpen(sessionId: sid) == false {
+                        let safeTitle = sanitizeTitleForQuotedHint(trimmedTitle)
+                        completion?(false, "已切回 Orca 工作区，「\(safeTitle)」标签页已关闭，请在右侧「智能体会话历史」中重新打开")
+                        return
+                    }
                 }
+            }
+
+            // 缺 macOS 辅助功能权限时直接给出清晰可操作提示（若目标标签已关闭则诚实报已关闭而非要求授权）
+            if !AXIsProcessTrusted() {
+                let permHint = effectiveIsBot
+                    ? "已切回 Orca：缺少「辅助功能」权限，请在灵动岛设置授予权限后即可自动切换 Bot 聊天"
+                    : "已切回 Orca 工作区：多标签切换需要「辅助功能」权限，请在灵动岛设置点击「打开系统设置」授权并重启"
+                completion?(false, permHint)
+                return
             }
 
             // 等待 Orca 主窗口及 AXWebArea 就绪（含 AXWebArea ch=0 脉冲自愈，最多 1.15s）
             waitUntilOrcaMainWindowReady(maxWait: 1.15)
+            guard isJumpCurrent(myGen) else { return }
 
             // 4. 多 Tab 项目 Worktree（或 Bot CLI 不可用时的兜底）：通过 DFS 无障碍精准定位顶栏 Tab / 左侧栏会话按钮
             let liveTabLabel = orcaSessionId.flatMap { readAllUnifiedTabLabels(force: true)[$0] }
+            let exactTabLabel = orcaSessionId.flatMap { wtSnapshot?.tab(forSessionId: $0)?.label } ?? liveTabLabel ?? tabLabel
+            let siblingLabels = orcaSessionId.flatMap { wtSnapshot?.siblingLabels(excludingSessionId: $0) } ?? []
             let liveWtMeta = orcaSessionId.flatMap { worktreeAgentMeta(for: $0) } ?? initialWtMeta
-            resolvedBotName = resolvedBotName ?? liveWtMeta?.botName
-            let homeTokens: Set<String> = ["home", "home chat", "主聊天"]
-            let effectiveIsBotHome: Bool = isBotHome || (isBot && (
-                trimmedTitle.hasSuffix(" · 主聊天")
-                || trimmedTitle.hasSuffix("·主聊天")
-                || [liveTabLabel, tabLabel, liveWtMeta?.topicTitle]
+            if effectiveIsBot {
+                resolvedBotName = resolvedBotName ?? liveWtMeta?.botName
+            } else {
+                resolvedBotName = nil
+            }
+            let effectiveIsBotHome: Bool = preEffectiveIsBotHome || (effectiveIsBot && (
+                [liveTabLabel, tabLabel, liveWtMeta?.topicTitle]
                     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                     .contains(where: { homeTokens.contains($0) })
                 || (liveTabLabel == nil && tabLabel == nil && liveWtMeta?.topicTitle == nil
@@ -1486,7 +2320,7 @@ enum OrcaBridge {
             ))
 
             var candidates: [String] = []
-            for raw in [title, tabLabel, liveTabLabel, liveWtMeta?.topicTitle] {
+            for raw in [exactTabLabel, title, tabLabel, liveTabLabel, liveWtMeta?.topicTitle] {
                 if let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
                     let clean = t.replacingOccurrences(of: " · 主聊天", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !candidates.contains(t) { candidates.append(t) }
@@ -1494,14 +2328,35 @@ enum OrcaBridge {
                 }
             }
 
+            // 收集所有已知 Bot 名称（供 Orca 1.4.326 侧边栏区分 Bot 标题折叠按钮与支线聊天子工作者折叠按钮）
+            let knownBotNames: Set<String> = {
+                var set = Set<String>()
+                if effectiveIsBot, let bn = resolvedBotName, !bn.isEmpty { set.insert(compactTabMatchKey(bn)) }
+                cacheLock.lock()
+                for meta in cachedWtAgentMeta.values {
+                    if let bn = meta.botName, !bn.isEmpty { set.insert(compactTabMatchKey(bn)) }
+                }
+                for ag in cachedAgents where ag.isBot {
+                    if let ws = ag.workspace, !ws.isEmpty { set.insert(compactTabMatchKey(ws)) }
+                }
+                cacheLock.unlock()
+                return set
+            }()
+
             var switched = false
             var enteredTargetBotInThisFlow = false
             var consecutiveNotFound = 0
             // 仅当起跳前 DB 确实不在目标会话时，重试间隙的新 DB 匹配才可信（避免任务/自动化页旧 DB 造成假成功）
             let dbInitiallyDiffered = (orcaSessionId != nil && initialFocus?.activeOrcaSessionId != orcaSessionId)
 
-            // 最多 7 轮：覆盖「隐藏侧边栏 → 停在活动/任务/自动化页 → Bots 总组折叠 → 目标 Bot 折叠 → 进目标 Bot → 切顶栏子标签」组合恢复 + 冷 AX 复扫
+            let targetInFocusedSplit = orcaSessionId.map { wtSnapshot?.isTargetInFocusedSplitGroup(sessionId: $0) ?? true } ?? true
+            let targetGroupIndex = orcaSessionId.flatMap { wtSnapshot?.groupIndex(forSessionId: $0) }
+            let targetTabOrderIndex = orcaSessionId.flatMap { wtSnapshot?.tabOrderIndex(forSessionId: $0) }
+            let hasDuplicateSiblingLabel = orcaSessionId.map { wtSnapshot?.hasDuplicateTabLabel(forSessionId: $0) ?? false } ?? false
+
+            // 最多 7 轮：覆盖「隐藏侧边栏 → 停在活动/任务/自动化页 → Bots 总组折叠 → 目标 Bot 折叠 → 进目标 Bot → 溢出横滚切顶栏子标签」
             for attempt in 0..<7 {
+                guard isJumpCurrent(myGen) else { return }
                 if attempt > 0 {
                     if dbInitiallyDiffered, let sid = orcaSessionId,
                        readLiveFocusFromProfileDB()?.activeOrcaSessionId == sid {
@@ -1515,17 +2370,32 @@ enum OrcaBridge {
                     } else {
                         Thread.sleep(forTimeInterval: 0.22)
                     }
+                    guard isJumpCurrent(myGen) else { return }
                 }
                 let result = clickOrcaTargetTabOrSidebar(
                     worktreeId: worktreeId,
                     orcaSessionId: orcaSessionId,
                     candidateTitles: candidates,
-                    isBot: isBot,
+                    exactTabLabel: exactTabLabel,
+                    siblingLabels: siblingLabels,
+                    isBot: effectiveIsBot,
+                    allowNonBotSidebarFallback: !effectiveIsBot || treatAsNonBotFolder,
+                    cliWorktreeActivated: cliWorktreeActivated,
                     botName: resolvedBotName,
+                    knownBotCompactNames: knownBotNames,
                     isBotHome: effectiveIsBotHome,
-                    enteredTargetBotInThisFlow: enteredTargetBotInThisFlow
+                    enteredTargetBotInThisFlow: enteredTargetBotInThisFlow,
+                    dbInitiallyDiffered: dbInitiallyDiffered,
+                    targetGroupIndex: targetGroupIndex,
+                    targetTabOrderIndex: targetTabOrderIndex,
+                    targetInFocusedSplit: targetInFocusedSplit,
+                    hasMultipleTabGroups: (wtSnapshot?.groups.count ?? 0) > 1,
+                    hasDuplicateSiblingLabel: hasDuplicateSiblingLabel,
+                    isCancelled: { !isJumpCurrent(myGen) }
                 )
                 switch result {
+                case .cancelled:
+                    return
                 case .switched:
                     switched = true
                 case .enteredTargetBot:
@@ -1545,8 +2415,10 @@ enum OrcaBridge {
                 if switched || consecutiveNotFound >= 2 { break }
             }
 
+            guard isJumpCurrent(myGen) else { return }
+
             // 非 Bot Worktree 兜底：若 CLI 已成功激活目标 Worktree，且 DB 确认该 Worktree 当前激活的正是目标会话（只是 Chromium AXWebArea 休眠导致无法扫描顶栏），视作已到位
-            if !switched, !isBot, cliWorktreeActivated, let sid = orcaSessionId, !sid.isEmpty {
+            if !switched, !effectiveIsBot, cliWorktreeActivated, let sid = orcaSessionId, !sid.isEmpty {
                 let afterFocus = readLiveFocusFromProfileDB()
                 if afterFocus?.activeWorktreeId == worktreeId && afterFocus?.activeOrcaSessionId == sid {
                     switched = true
@@ -1557,9 +2429,24 @@ enum OrcaBridge {
                 invalidateActiveWorktreeCache()
                 completion?(true, nil)
             } else {
-                let fallbackHint = isBot
-                    ? "已切回 Orca，请在左侧栏点选「\(resolvedBotName ?? title)」"
-                    : "已切回 Orca 工作区，若标签页已关闭请在左侧栏打开「\(title)」"
+                let targetClosedInDB: Bool = {
+                    guard !effectiveIsBot, let wt = worktreeId, !wt.isEmpty, let sid = orcaSessionId, !sid.isEmpty else {
+                        return false
+                    }
+                    return readWorktreeTabSnapshot(worktreeId: wt)?.isTargetTabOpen(sessionId: sid) == false
+                }()
+                let fallbackHint: String = {
+                    if effectiveIsBot {
+                        let safeBot = sanitizeTitleForQuotedHint(resolvedBotName ?? title)
+                        return "已切回 Orca，请在左侧栏点选「\(safeBot)」"
+                    }
+                    if targetClosedInDB {
+                        let safeTitle = sanitizeTitleForQuotedHint(trimmedTitle)
+                        return "已切回 Orca 工作区，「\(safeTitle)」标签页已关闭，请在右侧「智能体会话历史」中重新打开"
+                    }
+                    let safeTitle = sanitizeTitleForQuotedHint(title)
+                    return "已切回 Orca 工作区，若标签页未切到位请点击顶栏「\(safeTitle)」"
+                }()
                 completion?(false, fallbackHint)
             }
         }
@@ -1570,6 +2457,22 @@ enum OrcaBridge {
         case enteredTargetBot
         case retryNeeded
         case notFound
+        case cancelled
+    }
+
+    /// 跨工作区防误跳守卫：无论 Bot 还是普通项目工作区，均须先确认当前已处于目标工作区，才允许点击顶栏 Tab（杜绝工作区激活失败或冲突时误点当前项目的同名标签）
+    static func canClickTopTabInCurrentWorkspace(
+        isBot: Bool,
+        targetWorktreeId: String?,
+        liveWorktreeId: String?,
+        cliWorktreeActivated: Bool,
+        enteredTargetBotInThisFlow: Bool
+    ) -> Bool {
+        guard let target = targetWorktreeId, !target.isEmpty else { return false }
+        if let live = liveWorktreeId, !live.isEmpty {
+            return live == target
+        }
+        return isBot ? enteredTargetBotInThisFlow : cliWorktreeActivated
     }
 
     /// 获取 Orca 真正的主窗口：优先选择 `AXStandardWindow` 且标题为 `"Orca"` 的主窗口，杜绝辅助弹窗/浮层误劫持
@@ -1715,11 +2618,24 @@ enum OrcaBridge {
         worktreeId: String?,
         orcaSessionId: String?,
         candidateTitles: [String],
+        exactTabLabel: String?,
+        siblingLabels: [String],
         isBot: Bool,
+        allowNonBotSidebarFallback: Bool,
+        cliWorktreeActivated: Bool,
         botName: String?,
+        knownBotCompactNames: Set<String>,
         isBotHome: Bool,
-        enteredTargetBotInThisFlow: Bool
+        enteredTargetBotInThisFlow: Bool,
+        dbInitiallyDiffered: Bool,
+        targetGroupIndex: Int?,
+        targetTabOrderIndex: Int?,
+        targetInFocusedSplit: Bool,
+        hasMultipleTabGroups: Bool,
+        hasDuplicateSiblingLabel: Bool,
+        isCancelled: () -> Bool
     ) -> OrcaJumpAttemptResult {
+        guard !isCancelled() else { return .cancelled }
         guard AXIsProcessTrusted(),
               let orcaApp = NSWorkspace.shared.runningApplications.first(where: {
                   $0.bundleIdentifier == bundleIdentifier && !$0.isTerminated
@@ -1736,7 +2652,7 @@ enum OrcaBridge {
             case sidebarWorkspaceList
             case sidebarBotsList
             case sidebarProjectsList
-            case mainTabGroup(minY: CGFloat, maxX: CGFloat)
+            case mainTabGroup(groupIndex: Int, groupFrame: CGRect, inScrollableStrip: Bool, containerBounds: CGRect?)
         }
 
         func axFrame(_ el: AXUIElement) -> CGRect {
@@ -1777,57 +2693,115 @@ enum OrcaBridge {
             }
             return nil
         }
-        /// 仅精准拦截系统功能/危险控件，绝不误杀以「关闭/删除/移除/更多/为」开头的真实用户聊天标题
-        func isUnsafeActionLabel(_ label: String, role: String = "", frame: CGRect = .zero, domClasses: [String] = []) -> Bool {
-            if role == "AXPopUpButton" { return true }
-            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return false }
-            let lower = trimmed.lowercased()
-            let blockedPrefixes = [
-                "关闭选项卡", "close tab",
-                "聊天操作", "chat actions",
-                "窗格操作", "pane actions",
-                "bot 选项", "bot options",
-                "工作区选项", "workspace options",
-                "新标签页", "new tab",
-                "新建 bot", "新工作区", "new workspace",
-                "折叠所有", "collapse all", "展开所有", "expand all",
-                "标为未读", "mark as unread", "标为已读", "mark as read",
-                "搜索 bots", "search bots",
-                "切换右侧边栏", "toggle right sidebar",
-                "隐藏导航栏", "hide navigation",
-                "交接给智能体", "向右拆分", "split right",
-                "移除工作区", "删除工作区", "remove workspace", "delete workspace",
-            ]
-            if blockedPrefixes.contains(where: { lower.hasPrefix($0) }) { return true }
-            if trimmed.contains("的项目操作") { return true }
-            if trimmed.hasPrefix("为 ") && trimmed.contains("创建") { return true }
-            if role == "AXButton" && frame.width > 0 && frame.width < 26
-                && (trimmed.contains("关闭") || lower.contains("close") || domClasses.contains("z-10")) {
-                return true
+        func hasAncestorBotChat(_ el: AXUIElement) -> Bool {
+            var cur = axParent(el)
+            for _ in 0..<3 {
+                guard let node = cur else { break }
+                if axDomClasses(node).contains("group/bot-chat") { return true }
+                cur = axParent(node)
             }
             return false
         }
-        /// 零防抖判断目标 DOM 节点（或其直接父卡片）是否已切为活跃态（Orca React 同步挂载 `bg-sidebar-accent` / `bg-pill-active-bg`）
-        func isElementVisuallyActive(_ el: AXUIElement) -> Bool {
+        /// 零防抖判断目标 DOM 节点（或其直接父卡片）是否已切为活跃态（严格整 token 匹配，免疫 Tailwind 任意变体伪命中）
+        func isElementVisuallyActive(_ el: AXUIElement, inUnfocusedSplit: Bool = false) -> Bool {
+            if inUnfocusedSplit { return false }
             func hasActiveClass(_ node: AXUIElement) -> Bool {
                 let cls = axDomClasses(node)
-                if cls.contains("bg-sidebar-accent")
-                    || cls.contains("bg-pill-active-bg")
-                    || cls.contains("text-tab-active-foreground") {
-                    return true
-                }
-                return axBool(node, kAXSelectedAttribute as CFString) == true
+                let sel = axBool(node, kAXSelectedAttribute as CFString) == true
+                return isVisuallyActiveClasses(cls, axSelected: sel, inUnfocusedSplitGroup: false)
             }
             if hasActiveClass(el) { return true }
             if let parent = axParent(el), hasActiveClass(parent) { return true }
             return false
         }
-        /// 沿元素自身或最多 3 层父节点查找支持 AXPress 的安全按钮；若被滚出视口（h<12）先 AXScrollToVisible 等滚入再 AXPress，返回实际触发的节点
+        /// 查找顶栏标签内部的关闭 `×` 子按钮矩形（供安全指针点击避开关闭按钮）
+        func findCloseButtonFrame(in tabEl: AXUIElement) -> CGRect? {
+            var cRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(tabEl, kAXChildrenAttribute as CFString, &cRef) == .success,
+                  let cs = cRef as? [AXUIElement] else { return nil }
+            for child in cs {
+                let r = axStr(child, kAXRoleAttribute as CFString) ?? ""
+                let t = (axStr(child, kAXTitleAttribute as CFString) ?? "").lowercased()
+                let cls = axDomClasses(child)
+                if r == "AXButton" && (t.hasPrefix("关闭选项卡") || t.hasPrefix("close tab") || cls.contains("z-10")) {
+                    let cf = axFrame(child)
+                    if cf.width > 0 && cf.height > 0 { return cf }
+                }
+            }
+            return nil
+        }
+        /// 当 `AXPress` 未触发 Orca `SortableTab`（其监听 `onPointerDown`+`pointerup`）时，
+        /// 先做可见条带约束 + `AXUIElementCopyElementAtPosition` 真实像素命中校验（确认命中点属于 Orca 且落在目标标签非关闭子区、未被灵动岛面板或邻近按钮遮挡），再发左键点击并恢复光标。
+        func sendSafePointerClick(on el: AXUIElement, within windowFrame: CGRect, stripBounds: CGRect?) -> Bool {
+            let f = axFrame(el)
+            guard f.width >= 24, f.height >= 12,
+                  f.minX >= windowFrame.minX - 2, f.maxX <= windowFrame.maxX + 2,
+                  f.minY >= windowFrame.minY - 2, f.maxY <= windowFrame.maxY + 2 else {
+                return false
+            }
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleIdentifier else {
+                return false
+            }
+            let closeFrame = findCloseButtonFrame(in: el)
+            guard let clickPt = safeTabClickPoint(for: f, closeButtonFrame: closeFrame, stripBounds: stripBounds) else {
+                return false
+            }
+
+            // 真实 AX 坐标命中校验：严防点到灵动岛自身面板、向左滚动钮、相邻标签或关闭 × 按钮！
+            let systemWide = AXUIElementCreateSystemWide()
+            var hitRef: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(systemWide, Float(clickPt.x), Float(clickPt.y), &hitRef) == .success,
+                  let hitEl = hitRef else {
+                return false
+            }
+            var hitPid: pid_t = 0
+            guard AXUIElementGetPid(hitEl, &hitPid) == .success,
+                  hitPid == orcaApp.processIdentifier else {
+                return false
+            }
+            var reachedTarget = false
+            var walk: AXUIElement? = hitEl
+            for _ in 0..<8 {
+                guard let node = walk else { break }
+                if CFEqual(node, el) {
+                    reachedTarget = true
+                    break
+                }
+                let nr = axStr(node, kAXRoleAttribute as CFString) ?? ""
+                let nf = axFrame(node)
+                let ncls = axDomClasses(node)
+                let nlbl = [axStr(node, kAXTitleAttribute as CFString), axStr(node, kAXDescriptionAttribute as CFString)]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty }) ?? ""
+                if isUnsafeOrcaActionLabel(nlbl, role: nr, frame: nf, domClasses: ncls) {
+                    return false
+                }
+                walk = axParent(node)
+            }
+            guard reachedTarget, !isCancelled() else { return false }
+
+            let savedPos = CGEvent(source: nil)?.location
+            guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: clickPt, mouseButton: .left),
+                  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: clickPt, mouseButton: .left) else {
+                return false
+            }
+            down.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.028)
+            up.post(tap: .cghidEventTap)
+            if let savedPos {
+                Thread.sleep(forTimeInterval: 0.015)
+                if let moveBack = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: savedPos, mouseButton: .left) {
+                    moveBack.post(tap: .cghidEventTap)
+                }
+            }
+            return true
+        }
+        /// 沿元素自身或最多 3 层父节点查找支持 AXPress 的安全按钮；若被滚出视口先 AXScrollToVisible 等滚入再 AXPress，返回实际触发的节点
         func scrollAndAXPress(_ el: AXUIElement) -> AXUIElement? {
+            guard !isCancelled() else { return nil }
             var cur: AXUIElement? = el
             for _ in 0..<4 {
-                guard let node = cur else { break }
+                guard !isCancelled(), let node = cur else { break }
                 let role = axStr(node, kAXRoleAttribute as CFString) ?? ""
                 let frame = axFrame(node)
                 let domClasses = axDomClasses(node)
@@ -1835,13 +2809,15 @@ enum OrcaBridge {
                     axStr(node, kAXTitleAttribute as CFString),
                     axStr(node, kAXDescriptionAttribute as CFString),
                 ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty }) ?? ""
-                if !isUnsafeActionLabel(label, role: role, frame: frame, domClasses: domClasses) {
+                if !isUnsafeOrcaActionLabel(label, role: role, frame: frame, domClasses: domClasses) {
                     let actions = axActions(node)
                     if actions.contains(kAXPressAction as String) {
                         if (frame.height < 12 || frame.width < 12), actions.contains("AXScrollToVisible") {
+                            guard !isCancelled() else { return nil }
                             _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
                             var becameVisible = false
                             for _ in 0..<7 {
+                                guard !isCancelled() else { return nil }
                                 Thread.sleep(forTimeInterval: 0.05)
                                 let updated = axFrame(node)
                                 if updated.height >= 12 && updated.width >= 12 {
@@ -1849,15 +2825,19 @@ enum OrcaBridge {
                                     break
                                 }
                             }
-                            if !becameVisible, let p = axParent(node), axActions(p).contains("AXScrollToVisible") {
+                            if !becameVisible, !isCancelled(), let p = axParent(node), axActions(p).contains("AXScrollToVisible") {
+                                guard !isCancelled() else { return nil }
                                 _ = AXUIElementPerformAction(p, "AXScrollToVisible" as CFString)
                                 Thread.sleep(forTimeInterval: 0.08)
+                                guard !isCancelled() else { return nil }
                                 _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
                                 Thread.sleep(forTimeInterval: 0.08)
                             }
                         } else if actions.contains("AXScrollToVisible") {
+                            guard !isCancelled() else { return nil }
                             _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
                         }
+                        guard !isCancelled() else { return nil }
                         if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
                             return node
                         }
@@ -1868,128 +2848,63 @@ enum OrcaBridge {
             return nil
         }
 
-        /// 等待确认跳转生效：并行检测 profile-state.db 与 React DOM 活跃态类（零防抖）；仅在精确可见目标上才放行兜底
+        /// 严格确认跳转生效：并行检测 `profile-state.db` 与聚焦窗格 DOM 活跃态类，彻底杜绝「AXPress 返回 .success 但原地不动」假成功
         func waitSwitchConfirmation(
             pressedEl: AXUIElement,
             expectedSessionId: String?,
-            pressSucceededOnExactTarget: Bool
+            allowUnchangedDBMatch: Bool = false,
+            requireDBConfirmation: Bool = false,
+            polls: Int = 7
         ) -> Bool {
-            for _ in 0..<8 {
+            let effectivePolls = requireDBConfirmation ? max(polls, 22) : polls
+            for _ in 0..<effectivePolls {
+                guard !isCancelled() else { return false }
                 Thread.sleep(forTimeInterval: 0.05)
-                if let sid = expectedSessionId, !sid.isEmpty,
-                   readLiveFocusFromProfileDB()?.activeOrcaSessionId == sid {
-                    return true
-                }
-                if isElementVisuallyActive(pressedEl) {
+                guard !isCancelled() else { return false }
+                let dbMatched: Bool = {
+                    guard (dbInitiallyDiffered || allowUnchangedDBMatch),
+                          let sid = expectedSessionId, !sid.isEmpty else { return false }
+                    return readLiveFocusFromProfileDB()?.activeOrcaSessionId == sid
+                }()
+                let visual = requireDBConfirmation ? false : isElementVisuallyActive(pressedEl)
+                if isJumpConfirmationSatisfied(
+                    dbMatched: dbMatched,
+                    visuallyActive: visual,
+                    requireDBConfirmation: requireDBConfirmation
+                ) {
                     return true
                 }
             }
-            let finalFrame = axFrame(pressedEl)
-            let isVisibleOrNoDomClass = finalFrame.height >= 12 || axDomClasses(pressedEl).isEmpty
-            return pressSucceededOnExactTarget && isVisibleOrNoDomClass
+            return false
         }
 
         guard let win = resolveOrcaMainWindow(appEl: appEl) else { return .notFound }
 
-        func normalizedTitle(_ raw: String) -> String {
-            var s = raw
-                .replacingOccurrences(of: "未读的智能体完成", with: "")
-                .replacingOccurrences(of: "完成 · 未读", with: "")
-                .replacingOccurrences(of: "工作中", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            // 截断 Orca 顶栏 / 侧边栏附加的说明与关闭提示（含中英文）
-            let cutTokens = [
-                "关闭选项卡", "Close tab", "close tab",
-                ", 主聊天：", "，主聊天：", ", 主聊天:", ", Home:", ", Home：", ", home:",
-                ", 支线聊天：", "，支线聊天：", ", 支线聊天:", ", Side chat:", ", Side chat：", ", side chat:",
-                " · 支线聊天", "·支线聊天", " · Side chat", " · side chat",
-            ]
-            for token in cutTokens {
-                if let r = s.range(of: token, options: .caseInsensitive) {
-                    s = String(s[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-            if let sideRange = s.range(of: "支线聊天") {
-                s = String(s[..<sideRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-
-            // 循环剥离尾部相对时间与实时状态（如 " · 现在" / " · 正在回复" / " · 10小时" / " · 1天" / " · 5m"）
-            while let dotRange = s.range(of: " · ", options: .backwards) {
-                let tail = String(s[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let tailLower = tail.lowercased()
-                let isRelativeTimeOrStatus = tail == "现在" || tail == "正在回复" || tail == "工作中"
-                    || tailLower == "just now" || tailLower == "replying" || tailLower == "working"
-                    || tail.hasSuffix("分钟") || tail.hasSuffix("小时") || tail.hasSuffix("天") || tail.hasSuffix("秒")
-                    || (tailLower.count >= 2 && tailLower.count <= 4
-                        && ["s", "m", "h", "d"].contains(String(tailLower.suffix(1)))
-                        && tailLower.dropLast().allSatisfy({ $0.isNumber }))
-                if isRelativeTimeOrStatus {
-                    s = String(s[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                } else {
-                    break
-                }
-            }
-
-            while s.hasSuffix("...") { s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
-            while s.hasSuffix("…") { s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
-            let trimPunct = CharacterSet(charactersIn: ",，·•:： ")
-            s = s.trimmingCharacters(in: trimPunct)
-            return s.lowercased()
-        }
-
-        func compactMatchKey(_ raw: String) -> String {
-            let norm = normalizedTitle(raw)
-            let stripped = norm.unicodeScalars.filter { scalar in
-                !CharacterSet.whitespacesAndNewlines.contains(scalar)
-                    && scalar != "·" && scalar != "•" && scalar != "　"
-                    && scalar != "," && scalar != "，" && scalar != "…"
-            }
-            return String(String.UnicodeScalarView(stripped))
-        }
-
-        func scoreTitleMatch(rawLabel: String, targetPairs: [(norm: String, compact: String)]) -> Int {
-            let norm = normalizedTitle(rawLabel)
-            let comp = compactMatchKey(rawLabel)
-            guard !comp.isEmpty || !norm.isEmpty else { return 0 }
-            var score = 0
-            for target in targetPairs {
-                if comp == target.compact || norm == target.norm {
-                    score = max(score, 100)
-                } else if target.compact.count >= 4 && (comp.contains(target.compact) || (comp.count >= 4 && target.compact.contains(comp))) {
-                    score = max(score, 82)
-                } else if target.compact.count >= 10 && comp.count >= 10 {
-                    let prefixLen = min(14, min(target.compact.count, comp.count))
-                    if comp.prefix(prefixLen) == target.compact.prefix(prefixLen) {
-                        score = max(score, 80)
-                    }
-                } else if target.norm.count >= 4 && (norm.contains(target.norm) || (norm.count >= 4 && target.norm.contains(norm))) {
-                    score = max(score, 78)
-                }
-            }
-            return score
-        }
-
-        func botMatchesKey(_ ownerComp: String?, _ targetComp: String?) -> Bool {
-            guard let o = ownerComp, !o.isEmpty, let b = targetComp, !b.isEmpty else { return false }
-            return o == b || o.contains(b) || b.contains(o)
-        }
-
         let wf = axFrame(win)
         guard wf.width >= 300, wf.height >= 200 else { return .notFound }
 
-        let targetPairs: [(norm: String, compact: String)] = candidateTitles.compactMap { raw in
-            let n = normalizedTitle(raw)
-            let c = compactMatchKey(raw)
-            guard n.count >= 2 || c.count >= 2 else { return nil }
-            return (n, c)
-        }
-        let botCompactKey = botName.map { compactMatchKey($0) }
+        let botCompactKey = botName.map { compactTabMatchKey($0) }
         let sidebarMaxWidth = max(420.0, min(wf.width * 0.38, 540.0))
 
-        // DFS 文档序扫描：按语义 DOM 容器（workspace-list-region / bot-sidebar-scrollbar / group/tab-group）严格分区
-        var topTabMatches: [(score: Int, frame: CGRect, el: AXUIElement)] = []
-        var botHomeTopTab: (frame: CGRect, el: AXUIElement)? = nil
+        struct TopTabCandidate {
+            let score: Int
+            let frame: CGRect
+            let el: AXUIElement
+            let groupIndex: Int
+            let orderInGroup: Int
+            let inScrollableStrip: Bool
+            let containerBounds: CGRect?
+            let groupFrame: CGRect
+        }
+
+        // DFS 文档序扫描：按语义 DOM 容器严格分区，并对多分屏组各自独立记录 strip 矩形、滚页按钮与标签序号
+        var topTabMatches: [TopTabCandidate] = []
+        var botHomeTopTab: TopTabCandidate? = nil
+        var nextTabGroupIndex = 0
+        var tabCountByGroup: [Int: Int] = [:]
+        var tabStripFrameByGroup: [Int: CGRect] = [:]
+        var scrollTabsLeftBtnByGroup: [Int: AXUIElement] = [:]
+        var scrollTabsRightBtnByGroup: [Int: AXUIElement] = [:]
         var sidebarMatches: [(score: Int, frame: CGRect, el: AXUIElement)] = []
         var botHomeByOwner: [String: (frame: CGRect, el: AXUIElement)] = [:]
         var botHeaderCardByOwner: [String: (frame: CGRect, el: AXUIElement)] = [:]
@@ -2006,10 +2921,12 @@ enum OrcaBridge {
         var sawAnySidebarItem = false
         var sawBotsOrProjectsSection = false
         var currentBotOwnerCompact: String? = nil
+        var lastSeenBotChatCompact: String? = nil
 
         var stack: [(AXUIElement, ScanZone)] = [(win, .root)]
         var visited = 0
         while let (e, zone) = stack.popLast(), visited < 3200 {
+            if isCancelled() { return .cancelled }
             visited += 1
             let role = axStr(e, kAXRoleAttribute as CFString) ?? ""
             let subrole = axStr(e, kAXSubroleAttribute as CFString) ?? ""
@@ -2049,17 +2966,50 @@ enum OrcaBridge {
                 sawBotsOrProjectsSection = true
                 sawAnySidebarItem = true
                 currentBotOwnerCompact = nil
+                lastSeenBotChatCompact = nil
                 childZone = .sidebarProjectsList
             } else if domClasses.contains("group/tab-group") {
                 sawTabGroupRegion = true
                 tabGroupMinX = min(tabGroupMinX, f.minX)
                 tabGroupMaxX = max(tabGroupMaxX, f.maxX)
-                childZone = .mainTabGroup(minY: f.minY, maxX: f.maxX)
+                let gIdx = nextTabGroupIndex
+                nextTabGroupIndex += 1
+                childZone = .mainTabGroup(groupIndex: gIdx, groupFrame: f, inScrollableStrip: false, containerBounds: nil)
+            } else if case .mainTabGroup(let gIdx, let gFrame, _, let prevBounds) = zone {
+                switch classifyTabContainer(domClasses: domClasses) {
+                case .pinnedSlot:
+                    childZone = .mainTabGroup(
+                        groupIndex: gIdx,
+                        groupFrame: gFrame,
+                        inScrollableStrip: false,
+                        containerBounds: f.width > 20 ? f : prevBounds
+                    )
+                case .scrollableStrip:
+                    if f.width > 40 {
+                        tabStripFrameByGroup[gIdx] = f
+                    }
+                    childZone = .mainTabGroup(
+                        groupIndex: gIdx,
+                        groupFrame: gFrame,
+                        inScrollableStrip: true,
+                        containerBounds: f.width > 40 ? f : prevBounds
+                    )
+                case .other:
+                    break
+                }
+            }
+
+            if case .mainTabGroup(let gIdx, _, _, _) = childZone, role == "AXButton" {
+                if lowerRaw == "向左滚动标签页" || lowerRaw == "scroll tabs left" {
+                    scrollTabsLeftBtnByGroup[gIdx] = e
+                } else if lowerRaw == "向右滚动标签页" || lowerRaw == "scroll tabs right" {
+                    scrollTabsRightBtnByGroup[gIdx] = e
+                }
             }
 
             // 剪枝 2：进入主标签组后，仅扫描其顶部标签栏（y <= tabGroup.minY + 60），直接跳过下方正文/编辑器/终端
-            if case .mainTabGroup(let tgMinY, _) = childZone, !domClasses.contains("group/tab-group") {
-                if f.minY > tgMinY + 60 {
+            if case .mainTabGroup(_, let gFrame, _, _) = childZone, !domClasses.contains("group/tab-group") {
+                if f.minY > gFrame.minY + 60 {
                     continue
                 }
             }
@@ -2076,16 +3026,17 @@ enum OrcaBridge {
                 workspaceNavButton = e
             }
 
-            // 项目列表 DOM ID 精确匹配（兜底 CLI 激活失败或普通 folder: 工作区）
-            if childZone == .sidebarProjectsList, !isBot, let wt = worktreeId, !wt.isEmpty,
+            // 项目列表 DOM ID 精确匹配（兜底 CLI 激活失败或普通 folder: 工作区；按后缀严格相等避免 `app` 误中 `app-dev`）
+            if childZone == .sidebarProjectsList, allowNonBotSidebarFallback, let wt = worktreeId, !wt.isEmpty,
                matchedWorktreeSidebarOption == nil, domId.hasPrefix("worktree-list-option-") {
-                let decoded = domId.removingPercentEncoding ?? domId
-                if decoded.contains(wt) {
+                let rawSuffix = String(domId.dropFirst("worktree-list-option-".count))
+                let decodedSuffix = rawSuffix.removingPercentEncoding ?? rawSuffix
+                if decodedSuffix == wt || rawSuffix == wt {
                     matchedWorktreeSidebarOption = e
                 }
             }
 
-            let isDangerousOrMenu = isUnsafeActionLabel(rawLabel, role: role, frame: f, domClasses: domClasses)
+            let isDangerousOrMenu = isUnsafeOrcaActionLabel(rawLabel, role: role, frame: f, domClasses: domClasses)
 
             if !isDangerousOrMenu && !rawLabel.isEmpty {
                 let isInSemanticSidebar: Bool = {
@@ -2095,7 +3046,6 @@ enum OrcaBridge {
                     case .mainTabGroup:
                         return false
                     case .root:
-                        // 仅在未命中新 DOM 容器标记时才启用非重叠几何回退（y > 42 与顶栏 y <= 42 严格互斥！）
                         if sawWorkspaceListRegion || sawTabGroupRegion { return false }
                         return f.minX >= wf.minX && f.minX <= wf.minX + sidebarMaxWidth
                             && f.minY > wf.minY + 42 && f.minY <= wf.maxY - 12
@@ -2104,40 +3054,71 @@ enum OrcaBridge {
                     }
                 }()
 
-                let isInSemanticTopTabs: Bool = {
+                let topTabContext: (groupIndex: Int, groupFrame: CGRect, inScrollableStrip: Bool, containerBounds: CGRect?)? = {
                     switch childZone {
-                    case .mainTabGroup(let tgMinY, _):
-                        return f.minY >= tgMinY - 2 && f.minY <= tgMinY + 48
-                            && f.width >= 24 && f.width <= 460
-                            && f.height >= 12 && f.height <= 46
+                    case .mainTabGroup(let gIdx, let gFrame, let inScrollable, let cBounds):
+                        let hit = f.minY >= gFrame.minY - 4 && f.minY <= gFrame.minY + 48
+                            && f.width >= 0 && f.width <= 460
+                            && f.height >= 0 && f.height <= 46
+                        return hit ? (gIdx, gFrame, inScrollable, cBounds) : nil
                     case .sidebarWorkspaceList, .sidebarBotsList, .sidebarProjectsList:
-                        return false
+                        return nil
                     case .root:
-                        // 仅在未命中 DOM 容器标记时才启用非重叠几何回退（严格限定在顶栏 42px 条带内）
-                        if sawWorkspaceListRegion || sawTabGroupRegion { return false }
-                        return f.minY >= wf.minY && f.minY <= wf.minY + 42
+                        if sawWorkspaceListRegion || sawTabGroupRegion { return nil }
+                        let hit = f.minY >= wf.minY && f.minY <= wf.minY + 42
                             && f.minX >= wf.minX + 310
                             && f.width >= 24 && f.width <= 440
                             && f.height >= 12 && f.height <= 40
+                        return hit ? (0, wf, false, nil) : nil
                     }
                 }()
 
-                if isInSemanticTopTabs && (role == "AXButton" || subrole.lowercased().contains("sortable") || axActions(e).contains(kAXPressAction as String)) {
-                    let comp = compactMatchKey(rawLabel)
+                if let tabCtx = topTabContext, (role == "AXButton" || subrole.lowercased().contains("sortable") || axActions(e).contains(kAXPressAction as String)) {
+                    let orderInGroup: Int = {
+                        if role == "AXButton" && (domClasses.contains("h-pill") || subrole.lowercased().contains("sortable")) {
+                            let idx = tabCountByGroup[tabCtx.groupIndex, default: 0]
+                            tabCountByGroup[tabCtx.groupIndex] = idx + 1
+                            return idx
+                        }
+                        return tabCountByGroup[tabCtx.groupIndex, default: 0]
+                    }()
+                    let comp = compactTabMatchKey(rawLabel)
                     if (comp == "主聊天" || comp == "home" || comp == "homechat") && role == "AXButton" && botHomeTopTab == nil {
-                        botHomeTopTab = (f, e)
+                        botHomeTopTab = TopTabCandidate(
+                            score: 160,
+                            frame: f,
+                            el: e,
+                            groupIndex: tabCtx.groupIndex,
+                            orderInGroup: orderInGroup,
+                            inScrollableStrip: tabCtx.inScrollableStrip,
+                            containerBounds: tabCtx.containerBounds,
+                            groupFrame: tabCtx.groupFrame
+                        )
                     }
-                    var score = scoreTitleMatch(rawLabel: rawLabel, targetPairs: targetPairs)
+                    let score = scoreTopTabMatch(
+                        rawLabel: rawLabel,
+                        targetTitles: candidateTitles,
+                        exactTargetLabel: exactTabLabel,
+                        siblingLabels: siblingLabels,
+                        role: role,
+                        width: f.width,
+                        subrole: subrole
+                    )
                     if score > 0 {
-                        if role == "AXButton" { score += 30 }
-                        if f.width <= 380 { score += 10 }
-                        if subrole.lowercased().contains("sortable") { score += 5 }
-                        topTabMatches.append((score, f, e))
+                        topTabMatches.append(TopTabCandidate(
+                            score: score,
+                            frame: f,
+                            el: e,
+                            groupIndex: tabCtx.groupIndex,
+                            orderInGroup: orderInGroup,
+                            inScrollableStrip: tabCtx.inScrollableStrip,
+                            containerBounds: tabCtx.containerBounds,
+                            groupFrame: tabCtx.groupFrame
+                        ))
                     }
                 } else if isInSemanticSidebar {
                     sawAnySidebarItem = true
 
-                    // 1) 检测顶部「Bots / 项目」分组边界（兼容中英文）
                     if role == "AXButton" && (lowerRaw.hasPrefix("展开 bots") || lowerRaw.hasPrefix("展开bots") || lowerRaw.hasPrefix("expand bots")) {
                         sawBotsOrProjectsSection = true
                         collapsedBotsSectionButton = e
@@ -2148,50 +3129,39 @@ enum OrcaBridge {
                                 || rawLabel == "工作树" || lowerRaw == "worktrees" {
                         sawBotsOrProjectsSection = true
                         currentBotOwnerCompact = nil
+                        lastSeenBotChatCompact = nil
                     }
 
-                    // 2) 检测单个 Bot 标题的折叠/展开按钮（严格校验父节点为 `group/bot-row`，防止支线聊天子工作树 `24x24` 展开按钮污染 currentBotOwnerCompact）
-                    let botToggleInfo: (isCollapsed: Bool, sectionName: String)? = {
-                        guard role == "AXButton" else { return nil }
-                        let parentClasses = axParent(e).map { axDomClasses($0) } ?? []
-                        let isBotRowToggle = parentClasses.contains("group/bot-row")
-                            || parentClasses.contains("@container/bot-row")
-                            || (parentClasses.isEmpty && f.width >= 32)
-                        guard isBotRowToggle else { return nil }
-                        let rest: String
-                        let collapsedByLabel: Bool
-                        if lowerRaw.hasPrefix("折叠 ") {
-                            rest = String(rawLabel.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            collapsedByLabel = false
-                        } else if lowerRaw.hasPrefix("展开 ") {
-                            rest = String(rawLabel.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            collapsedByLabel = true
-                        } else if lowerRaw.hasPrefix("collapse ") {
-                            rest = String(rawLabel.dropFirst(9)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            collapsedByLabel = false
-                        } else if lowerRaw.hasPrefix("expand ") {
-                            rest = String(rawLabel.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            collapsedByLabel = true
-                        } else {
-                            return nil
-                        }
-                        let lowerRest = rest.lowercased()
-                        if rest.isEmpty || lowerRest.hasPrefix("bots") || lowerRest.hasPrefix("项目")
-                            || lowerRest.hasPrefix("projects") || lowerRest == "主聊天" || lowerRest == "home"
-                            || lowerRest.hasPrefix("所有") || lowerRest.hasPrefix("all") {
-                            return nil
-                        }
-                        let isCollapsed = collapsedByLabel || (axBool(e, "AXExpanded" as CFString) == false)
-                        return (isCollapsed, rest)
-                    }()
+                    let parentEl = axParent(e)
+                    let parentClasses = parentEl.map { axDomClasses($0) } ?? []
+                    let parsedToggle = parseBotHeaderToggleButton(
+                        rawLabel: rawLabel,
+                        role: role,
+                        frameWidth: f.width,
+                        parentClasses: parentClasses,
+                        ancestorHasBotChat: hasAncestorBotChat(e),
+                        knownBotCompactNames: knownBotCompactNames,
+                        lastSeenBotChatCompact: lastSeenBotChatCompact
+                    )
+                    let botToggleInfo: (isCollapsed: Bool, sectionName: String)? = parsedToggle.map { info in
+                        let collapsed = info.isCollapsed || (axBool(e, "AXExpanded" as CFString) == false)
+                        return (collapsed, info.sectionName)
+                    }
 
                     if let info = botToggleInfo {
-                        let sectionComp = compactMatchKey(info.sectionName)
+                        let sectionComp = compactTabMatchKey(info.sectionName)
                         currentBotOwnerCompact = sectionComp
-                        if let headerCard = axParent(e), axActions(headerCard).contains(kAXPressAction as String) {
-                            botHeaderCardByOwner[sectionComp] = (axFrame(headerCard), headerCard)
+                        lastSeenBotChatCompact = nil
+                        var cardCandidate = parentEl
+                        for _ in 0..<3 {
+                            guard let node = cardCandidate else { break }
+                            if axActions(node).contains(kAXPressAction as String) {
+                                botHeaderCardByOwner[sectionComp] = (axFrame(node), node)
+                                break
+                            }
+                            cardCandidate = axParent(node)
                         }
-                        if isBot && botMatchesKey(sectionComp, botCompactKey) {
+                        if isBot && botCompactMatches(sectionComp, botCompactKey) {
                             if info.isCollapsed {
                                 collapsedTargetBotButton = e
                             } else {
@@ -2201,41 +3171,56 @@ enum OrcaBridge {
                     } else if (role == "AXButton" || domClasses.contains("group/bot-chat"))
                                 && (lowerRaw == "主聊天" || lowerRaw.hasPrefix("主聊天 ·") || lowerRaw.hasPrefix("主聊天·")
                                     || lowerRaw == "home" || lowerRaw.hasPrefix("home ·") || lowerRaw.hasPrefix("home·")) {
+                        lastSeenBotChatCompact = "主聊天"
                         if let owner = currentBotOwnerCompact, !owner.isEmpty, botHomeByOwner[owner] == nil {
                             botHomeByOwner[owner] = (f, e)
                         }
                     }
 
-                    // 3) 侧边栏会话 / Bot 支线聊天匹配（仅匹配真实可点按钮/列表行，跨 Bot 时严格按所属 Bot 过滤防同名串台）
-                    let isClickableSidebarItem = (role == "AXButton" || role == "AXRow" || role == "AXCell" || domClasses.contains("group/bot-chat"))
-                    let isFolderOrToggle = botToggleInfo != nil
-                        || lowerRaw.hasPrefix("折叠 ") || lowerRaw.hasPrefix("展开 ")
-                        || lowerRaw.hasPrefix("collapse ") || lowerRaw.hasPrefix("expand ")
-                        || lowerRaw.hasPrefix("折叠bots") || lowerRaw.hasPrefix("展开bots")
-                        || lowerRaw.hasPrefix("隐藏 ") || lowerRaw.contains("的项目操作")
-                    if isClickableSidebarItem && !isFolderOrToggle {
-                        let belongsToOtherBot: Bool = {
-                            guard isBot, let bk = botCompactKey, !bk.isEmpty, let owner = currentBotOwnerCompact, !owner.isEmpty else {
-                                return false
+                    // 3) 侧边栏会话匹配严格限定为 Bot 目标（严禁非 Bot 多标签跳转跌落到侧边栏模糊标题匹配误点别的工作树或 Bot 支线！）
+                    if isBot {
+                        let isClickableSidebarItem = (role == "AXButton" || role == "AXRow" || role == "AXCell" || domClasses.contains("group/bot-chat"))
+                        let isFolderOrToggle = botToggleInfo != nil
+                            || lowerRaw.hasPrefix("折叠 ") || lowerRaw.hasPrefix("展开 ")
+                            || lowerRaw.hasPrefix("collapse ") || lowerRaw.hasPrefix("expand ")
+                            || lowerRaw.hasPrefix("折叠bots") || lowerRaw.hasPrefix("展开bots")
+                            || lowerRaw.hasPrefix("隐藏 ") || lowerRaw.contains("的项目操作")
+                        if isClickableSidebarItem && !isFolderOrToggle && childZone != .sidebarProjectsList {
+                            if domClasses.contains("group/bot-chat") {
+                                lastSeenBotChatCompact = compactTabMatchKey(rawLabel)
                             }
-                            return !botMatchesKey(owner, bk)
-                        }()
-                        if !belongsToOtherBot {
-                            var score = scoreTitleMatch(rawLabel: rawLabel, targetPairs: targetPairs)
-                            if score > 0 {
-                                if role == "AXButton" || role == "AXRow" { score += 30 }
-                                if lowerRaw.contains("支线聊天") || lowerRaw.contains("side chat") { score += 10 }
-                                if isBot && botMatchesKey(currentBotOwnerCompact, botCompactKey) {
-                                    score += 40
+                            let belongsToOtherBot: Bool = {
+                                guard let bk = botCompactKey, !bk.isEmpty else {
+                                    return false
                                 }
-                                sidebarMatches.append((score, f, e))
+                                guard let owner = currentBotOwnerCompact, !owner.isEmpty else {
+                                    return true
+                                }
+                                return !botCompactMatches(owner, bk)
+                            }()
+                            if !belongsToOtherBot {
+                                var score = scoreTopTabMatch(
+                                    rawLabel: rawLabel,
+                                    targetTitles: candidateTitles,
+                                    exactTargetLabel: exactTabLabel,
+                                    siblingLabels: siblingLabels,
+                                    role: role,
+                                    width: 120,
+                                    subrole: ""
+                                )
+                                if score > 0 {
+                                    if lowerRaw.contains("支线聊天") || lowerRaw.contains("side chat") { score += 10 }
+                                    if botCompactMatches(currentBotOwnerCompact, botCompactKey) {
+                                        score += 40
+                                    }
+                                    sidebarMatches.append((score, f, e))
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // DFS 按子节点逆序入栈，保证遍历严格遵循界面从上到下的文档顺序
             var cRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &cRef) == .success,
                let cs = cRef as? [AXUIElement], !cs.isEmpty {
@@ -2245,99 +3230,208 @@ enum OrcaBridge {
             }
         }
 
-        // 查找目标 Bot 对应的「主聊天」按钮与头部卡片（供 Bot 主聊天直达 & Bot 顶栏子标签两步路由复用）
         let matchedBotHome: (frame: CGRect, el: AXUIElement)? = {
             guard isBot, let bk = botCompactKey, !bk.isEmpty else { return nil }
             if let exact = botHomeByOwner[bk] { return exact }
-            return botHomeByOwner.first(where: { botMatchesKey($0.key, bk) })?.value
+            return botHomeByOwner.first(where: { botCompactMatches($0.key, bk) })?.value
         }()
         let matchedBotHeaderCard: (frame: CGRect, el: AXUIElement)? = {
             guard isBot, let bk = botCompactKey, !bk.isEmpty else { return nil }
             if let exact = botHeaderCardByOwner[bk] { return exact }
-            return botHeaderCardByOwner.first(where: { botMatchesKey($0.key, bk) })?.value
+            return botHeaderCardByOwner.first(where: { botCompactMatches($0.key, bk) })?.value
         }()
 
-        // 0) 若左侧栏整体被隐藏、或左侧停留在「活动/任务/自动化」而非「工作区」、或 Bots 总组被折叠，先自动恢复再复扫
-        let sidebarPhysicallyOpen = sawWorkspaceListRegion || (sawTabGroupRegion && tabGroupMinX >= wf.minX + 140)
-        if !sawAnySidebarItem {
-            if sidebarPhysicallyOpen, let wsNav = workspaceNavButton {
-                _ = scrollAndAXPress(wsNav)
-                return .retryNeeded
+        // 确保被横向裁切或滚出顶栏视口的标签页先滚入该组可见区域，再执行 AXPress + 必要时的 AX 命中校验安全左区指针点击兜底
+        func activateTopTabCandidate(_ cand: TopTabCandidate, allowAlreadyActiveShortCircuit: Bool) -> Bool {
+            let tabEl = cand.el
+            let unfocusedSplit = hasMultipleTabGroups && !targetInFocusedSplit
+            let liveFocus = readLiveFocusFromProfileDB()
+            let dbAlreadyAtTarget = (orcaSessionId != nil && liveFocus?.activeOrcaSessionId == orcaSessionId)
+            if allowAlreadyActiveShortCircuit
+                && sawTabGroupRegion
+                && !unfocusedSplit
+                && !hasDuplicateSiblingLabel
+                && isElementVisuallyActive(tabEl, inUnfocusedSplit: false)
+                && (orcaSessionId == nil || dbAlreadyAtTarget || liveFocus?.activeOrcaSessionId == nil) {
+                return true
             }
-            if !sidebarPhysicallyOpen, let toggleBtn = toggleSidebarButton {
-                _ = scrollAndAXPress(toggleBtn)
-                return .retryNeeded
-            }
-        }
-        if !sawBotsOrProjectsSection, let wsNav = workspaceNavButton {
-            _ = scrollAndAXPress(wsNav)
-            return .retryNeeded
-        }
-        if isBot, !matchedBotExpanded, collapsedTargetBotButton == nil, matchedBotHome == nil, matchedBotHeaderCard == nil,
-           let expandBotsBtn = collapsedBotsSectionButton {
-            _ = scrollAndAXPress(expandBotsBtn)
-            return .retryNeeded
-        }
 
-        let liveWt = readLiveFocusFromProfileDB()?.activeWorktreeId
-        let isConfirmedInTargetBotWorkspace = isBot && (enteredTargetBotInThisFlow || (worktreeId != nil && liveWt == worktreeId))
+            // 固定区（@container/pinned-home）使用自身槽位边界且绝不触发滚动条带按钮；滚动区（terminal-tab-strip）使用滚动条带边界
+            let stripBounds: CGRect? = cand.containerBounds ?? (cand.inScrollableStrip ? tabStripFrameByGroup[cand.groupIndex] : cand.groupFrame) ?? cand.groupFrame
+            let leftBtn = scrollTabsLeftBtnByGroup[cand.groupIndex]
+            let rightBtn = scrollTabsRightBtnByGroup[cand.groupIndex]
 
-        // 1) 顶栏 Tab 优先直达：
-        //    - 非 Bot Worktree：直接点顶栏匹配标签（若该顶栏标签已在工作区中呈活跃态，直接零点击确认到位！）
-        //    - Bot：仅在确认已处于目标 Bot 工作区内时才允许点顶栏 Tab（彻底杜绝跨 Bot 误点同名「主聊天」！）
-        if isBot && isBotHome && isConfirmedInTargetBotWorkspace, let homeTab = botHomeTopTab {
-            if sawTabGroupRegion && isElementVisuallyActive(homeTab.el) {
-                return .switched
+            func isClippedInStrip(_ rect: CGRect) -> Bool {
+                if rect.width < 36 || rect.height < 12 { return true }
+                if let strip = stripBounds, strip.width > 0 {
+                    return rect.minX < strip.minX + 1 || rect.maxX > strip.maxX - 1
+                }
+                return false
             }
-            if let pressed = scrollAndAXPress(homeTab.el),
-               waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, pressSucceededOnExactTarget: true) {
-                return .switched
-            }
-        }
-        if let bestTab = topTabMatches.max(by: { $0.score < $1.score }) {
-            let allowTopTab = !isBot || isConfirmedInTargetBotWorkspace
-            if allowTopTab && sawTabGroupRegion && bestTab.score >= 110 && isElementVisuallyActive(bestTab.el) {
-                return .switched
-            }
-            if allowTopTab, let pressed = scrollAndAXPress(bestTab.el) {
-                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, pressSucceededOnExactTarget: bestTab.score >= 110) {
-                    return .switched
+
+            var curFrame = axFrame(tabEl)
+            if cand.inScrollableStrip && isClippedInStrip(curFrame) {
+                if axActions(tabEl).contains("AXScrollToVisible") {
+                    guard !isCancelled() else { return false }
+                    _ = AXUIElementPerformAction(tabEl, "AXScrollToVisible" as CFString)
+                    Thread.sleep(forTimeInterval: 0.08)
+                    guard !isCancelled() else { return false }
+                    curFrame = axFrame(tabEl)
+                }
+                if isClippedInStrip(curFrame), let strip = stripBounds {
+                    let scrollRightFirst: Bool = {
+                        if curFrame.width > 0 {
+                            return curFrame.midX >= strip.midX
+                        }
+                        if let idx = targetTabOrderIndex {
+                            return idx >= 3
+                        }
+                        return true
+                    }()
+                    let primaryBtn = scrollRightFirst ? rightBtn : leftBtn
+                    let secondaryBtn = scrollRightFirst ? leftBtn : rightBtn
+                    for btn in [primaryBtn, secondaryBtn].compactMap({ $0 }) {
+                        for _ in 0..<6 {
+                            guard !isCancelled() else { return false }
+                            _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                            Thread.sleep(forTimeInterval: 0.07)
+                            curFrame = axFrame(tabEl)
+                            if !isClippedInStrip(curFrame) { break }
+                        }
+                        if isCancelled() { return false }
+                        if !isClippedInStrip(curFrame) { break }
+                    }
                 }
             }
+
+            guard !isCancelled() else { return false }
+
+            // 1) 首选零光标干扰的 AXPress（非焦点分屏或同名标签时必须严格验证）
+            let requireDB = hasDuplicateSiblingLabel || unfocusedSplit
+            if let pressed = scrollAndAXPress(tabEl),
+               waitSwitchConfirmation(
+                   pressedEl: pressed,
+                   expectedSessionId: orcaSessionId,
+                   requireDBConfirmation: requireDB,
+                   polls: requireDB ? 10 : 5
+               ) {
+                return true
+            }
+
+            guard !isCancelled() else { return false }
+
+            // 2) 若 AXPress 被 Orca `SortableTab`（仅监听 onPointerDown+pointerup）静默忽略，则在标签左侧安全区经 AX 命中校验后发真实左键点击并恢复光标
+            if sendSafePointerClick(on: tabEl, within: wf, stripBounds: stripBounds),
+               waitSwitchConfirmation(
+                   pressedEl: tabEl,
+                   expectedSessionId: orcaSessionId,
+                   allowUnchangedDBMatch: dbAlreadyAtTarget && !unfocusedSplit,
+                   requireDBConfirmation: requireDB,
+                   polls: 6
+               ) {
+                return true
+            }
+            return false
+        }
+
+        guard !isCancelled() else { return .cancelled }
+
+        let liveWt = readLiveFocusFromProfileDB()?.activeWorktreeId
+        let isConfirmedInTargetWorkspace = canClickTopTabInCurrentWorkspace(
+            isBot: isBot,
+            targetWorktreeId: worktreeId,
+            liveWorktreeId: liveWt,
+            cliWorktreeActivated: cliWorktreeActivated,
+            enteredTargetBotInThisFlow: enteredTargetBotInThisFlow
+        )
+
+        let bestTopTabCandidate: TopTabCandidate? = {
+            let indexed = topTabMatches.map { (score: $0.score, groupIndex: $0.groupIndex, orderInGroup: $0.orderInGroup) }
+            guard let bestIdx = selectBestTopTabIndex(
+                candidates: indexed,
+                preferredGroupIndex: targetGroupIndex,
+                preferredOrderInGroup: targetTabOrderIndex
+            ) else { return nil }
+            return topTabMatches[bestIdx]
+        }()
+
+        // 0) 若左侧栏整体被隐藏、或左侧停留在「活动/任务/自动化」而非「工作区」、或 Bots 总组被折叠：
+        //    非 Bot 工作区仅在已确认处于目标工作区且顶栏精确命中目标标签时，才可跳过展开侧边栏
+        let hasDirectTopTabHit = !isBot && isConfirmedInTargetWorkspace && (bestTopTabCandidate?.score ?? 0) >= 110
+        if !hasDirectTopTabHit {
+            let sidebarPhysicallyOpen = sawWorkspaceListRegion || (sawTabGroupRegion && tabGroupMinX >= wf.minX + 140)
+            if !sawAnySidebarItem {
+                if sidebarPhysicallyOpen, let wsNav = workspaceNavButton {
+                    _ = scrollAndAXPress(wsNav)
+                    return isCancelled() ? .cancelled : .retryNeeded
+                }
+                if !sidebarPhysicallyOpen, let toggleBtn = toggleSidebarButton {
+                    _ = scrollAndAXPress(toggleBtn)
+                    return isCancelled() ? .cancelled : .retryNeeded
+                }
+            }
+            if !sawBotsOrProjectsSection, let wsNav = workspaceNavButton {
+                _ = scrollAndAXPress(wsNav)
+                return isCancelled() ? .cancelled : .retryNeeded
+            }
+            if isBot, !matchedBotExpanded, collapsedTargetBotButton == nil, matchedBotHome == nil, matchedBotHeaderCard == nil,
+               let expandBotsBtn = collapsedBotsSectionButton {
+                _ = scrollAndAXPress(expandBotsBtn)
+                return isCancelled() ? .cancelled : .retryNeeded
+            }
+        }
+
+        guard !isCancelled() else { return .cancelled }
+
+        // 1) 顶栏 Tab 优先直达：
+        //    - 仅在确认已处于目标工作区（无论 Bot 或普通项目工作区）时才允许点顶栏 Tab，杜绝工作区切换失败时误点当前项目的同名标签
+        if isBot && isBotHome && isConfirmedInTargetWorkspace, let homeTab = botHomeTopTab {
+            if activateTopTabCandidate(homeTab, allowAlreadyActiveShortCircuit: true) {
+                return .switched
+            }
+            if isCancelled() { return .cancelled }
+        }
+        if let bestTab = bestTopTabCandidate, isConfirmedInTargetWorkspace {
+            if activateTopTabCandidate(bestTab, allowAlreadyActiveShortCircuit: bestTab.score >= 110) {
+                return .switched
+            }
+            if isCancelled() { return .cancelled }
         }
 
         // 2) 目标 Bot 在侧边栏处于折叠态：先展开一次再交由外层复扫点击其主聊天/支线聊天
         if isBot, !matchedBotExpanded, let collapsed = collapsedTargetBotButton {
             _ = scrollAndAXPress(collapsed)
-            return .retryNeeded
+            return isCancelled() ? .cancelled : .retryNeeded
         }
 
         // 3) Bot 主聊天：优先点 DFS 精确绑定的该 Bot「主聊天」按钮，缺失时兜底点 Bot 头部卡片
         if isBot && isBotHome {
             if let home = matchedBotHome, let pressed = scrollAndAXPress(home.el) {
-                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, pressSucceededOnExactTarget: true) {
+                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, allowUnchangedDBMatch: !dbInitiallyDiffered) {
                     return .switched
                 }
+                if isCancelled() { return .cancelled }
             }
             if let card = matchedBotHeaderCard, let pressed = scrollAndAXPress(card.el) {
-                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, pressSucceededOnExactTarget: true) {
+                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, allowUnchangedDBMatch: !dbInitiallyDiffered) {
                     return .switched
                 }
+                if isCancelled() { return .cancelled }
             }
         }
 
-        // 4) 侧边栏会话行 / Bot 支线聊天精确直达（支持滚出视口的 h=0/1 项自动滚入并触发）
-        if let bestSide = sidebarMatches.max(by: { $0.score < $1.score }) {
+        // 4) Bot 侧边栏支线聊天精确直达（严格仅限 Bot 目标，杜绝非 Bot 误点其他工作树或 Bot 卡片）
+        if isBot, let bestSide = sidebarMatches.max(by: { $0.score < $1.score }) {
             if let pressed = scrollAndAXPress(bestSide.el) {
-                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, pressSucceededOnExactTarget: bestSide.score >= 110) {
+                if waitSwitchConfirmation(pressedEl: pressed, expectedSessionId: orcaSessionId, allowUnchangedDBMatch: !dbInitiallyDiffered) {
                     return .switched
                 }
+                if isCancelled() { return .cancelled }
             }
         }
 
-        // 5) 非 Bot Worktree 侧边栏 DOM ID 精确直达兜底（解决 CLI 激活未落位或原生文件夹工作区无法被 CLI 激活）
-        if !isBot, let wtOpt = matchedWorktreeSidebarOption, liveWt != worktreeId {
-            // 优先点其内部的 cursor-pointer 卡片（避免误点右侧「创建新工作树」按钮）
+        // 5) 非 Bot Worktree（含普通 `folder:` 工作区）侧边栏 DOM ID 精确直达兜底
+        if allowNonBotSidebarFallback, let wtOpt = matchedWorktreeSidebarOption, liveWt != worktreeId {
             var clickableTarget: AXUIElement? = nil
             var q: [AXUIElement] = [wtOpt]
             var qi = 0
@@ -2356,18 +3450,18 @@ enum OrcaBridge {
                 }
             }
             if let target = clickableTarget, scrollAndAXPress(target) != nil {
-                return .retryNeeded
+                return isCancelled() ? .cancelled : .retryNeeded
             }
         }
 
         // 6) Bot 子聊天两步路由兜底：若该子聊天不在侧边栏（仅存在于该 Bot 的顶栏标签中），先切入该 Bot 主聊天/头部卡片，再交由下一轮命中第 1 步顶栏 Tab
-        if isBot && !isBotHome && !isConfirmedInTargetBotWorkspace {
+        if isBot && !isBotHome && !isConfirmedInTargetWorkspace {
             if let entryEl = matchedBotHome?.el ?? matchedBotHeaderCard?.el, scrollAndAXPress(entryEl) != nil {
-                return .enteredTargetBot
+                return isCancelled() ? .cancelled : .enteredTargetBot
             }
         }
 
-        return .notFound
+        return isCancelled() ? .cancelled : .notFound
     }
 
     /// 一次性通过 `orca account list --json` 获取 Claude / Antigravity / Codex 三家实时官方额度（0 切窗、无需打开老客户端）
@@ -2599,14 +3693,7 @@ enum OrcaBridge {
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
 
-        var env = ProcessInfo.processInfo.environment
-        let extraPaths = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-        if let existing = env["PATH"], !existing.isEmpty {
-            env["PATH"] = "\(extraPaths):\(existing)"
-        } else {
-            env["PATH"] = extraPaths
-        }
-        proc.environment = env
+        proc.environment = sanitizedCLIEnvironment()
 
         let doneSem = DispatchSemaphore(value: 0)
         final class DataBox: @unchecked Sendable { var data = Data() }
@@ -2618,7 +3705,7 @@ enum OrcaBridge {
             return nil
         }
 
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             box.data = outPipe.fileHandleForReading.readDataToEndOfFile()
             doneSem.signal()
         }

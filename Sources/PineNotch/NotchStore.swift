@@ -21,6 +21,8 @@ final class NotchStore {
     var isSyncingCodexQuota: Bool = false
     var monthlyUsage: [MonthlyVendorUsage] = []
     var todayTotalTokens: Int = 0
+    /// 后台采集到的非 Bot 多标签工作区标志（避免在主线程视图渲染期同步打开 SQLite）
+    var hasMultiTabNonBotWorktreeFromDB: Bool = false
 
     var selectedTab: NotchTab = .sessions
     var sessionFilter: SessionListFilter = .all
@@ -670,12 +672,16 @@ final class NotchStore {
             // 手动钉住时，清掉该轮旧的已确认标记，确保立刻进「待处理」
             confirmedReviewFingerprints.removeValue(forKey: session.id)
             persistReviewState()
-            showToast("已钉入「待处理」：\(shortToastTitle(session.title))", duration: 1.8)
+            showToast("已钉入「待处理」：「\(shortToastTitle(session.title))」", duration: 1.8)
         }
     }
 
     private func shortToastTitle(_ title: String) -> String {
-        title.count <= 14 ? title : String(title.prefix(13)) + "…"
+        let clean = title
+            .replacingOccurrences(of: "「", with: "[")
+            .replacingOccurrences(of: "」", with: "]")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.count <= 14 ? clean : String(clean.prefix(13)) + "…"
     }
 
     func replyFingerprint(for session: AgentSessionItem) -> String {
@@ -1017,6 +1023,25 @@ final class NotchStore {
         sessions.contains { !$0.isOrcaSession }
     }
 
+    /// 是否存在包含多标签页的非 Bot Orca 工作区（完全读取内存状态与后台采集快照，主线程零 SQLite I/O）
+    var hasMultiTabOrcaWorktrees: Bool {
+        if hasMultiTabNonBotWorktreeFromDB { return true }
+        var counts: [String: Int] = [:]
+        for s in sessions where s.isOrcaSession && !s.orcaIsBot {
+            if let wt = s.orcaWorktreeId, !wt.isEmpty, !wt.hasPrefix("folder:") {
+                let next = counts[wt, default: 0] + 1
+                if next >= 2 { return true }
+                counts[wt] = next
+            }
+        }
+        return false
+    }
+
+    /// 当前是否存在任一需要辅助功能权限的真实场景（独立客户端自动发送 / Orca 多标签精准切页）
+    var needsAccessibilityPermissionPrompt: Bool {
+        hasNonOrcaSessions || hasMultiTabOrcaWorktrees
+    }
+
     /// 当前前台焦点会话对象（支持超出前 8 条的会话实时快照）
     var focusedSession: AgentSessionItem? {
         if let fid = focusedSessionId, let hit = sessions.first(where: { $0.id == fid }) {
@@ -1178,7 +1203,7 @@ final class NotchStore {
     /// 展开态首帧智能预估高度（精准按实际渲染的可见条数/折叠态估算，杜绝首帧虚高留下大块黑底）
     func estimatedExpandedHeight(minHeight: CGFloat, maxHeight: CGFloat, headerHeight: CGFloat) -> CGFloat {
         let filterBarH: CGFloat = (!showSettingsOverlay && selectedTab == .sessions && !sessions.isEmpty) ? 34 : 0
-        let chromeBase = headerHeight + 1 + filterBarH + ((!isAccessibilityTrusted && hasNonOrcaSessions && !showSettingsOverlay && selectedTab == .sessions) ? 36 : 0)
+        let chromeBase = headerHeight + 1 + filterBarH + ((!isAccessibilityTrusted && needsAccessibilityPermissionPrompt && !showSettingsOverlay && selectedTab == .sessions) ? 36 : 0)
         let paddingVertical: CGFloat = 18
         let estimatedContent: CGFloat = {
             if showSettingsOverlay { return 460 }
@@ -2325,6 +2350,10 @@ final class NotchStore {
             orcaSessionId: s.orcaSessionId,
             orcaWorktreeId: s.orcaWorktreeId,
             orcaBadgeText: s.orcaBadgeText,
+            orcaIsBot: s.orcaIsBot,
+            orcaBotName: s.orcaIsBot ? (s.orcaBotName ?? s.orcaWorkspace) : nil,
+            orcaIsBotHome: s.orcaIsBotHome,
+            orcaTabLabel: s.orcaTabLabel,
             needsUserReply: !isError,
             isErrorAlert: isError,
             timestamp: s.lastActivity
@@ -2519,6 +2548,13 @@ final class NotchStore {
             vendor: session.vendor,
             title: session.title,
             summary: summaryText.isEmpty ? "任务已完成，可点击跳转查看详情。" : summaryText,
+            orcaSessionId: session.orcaSessionId,
+            orcaWorktreeId: session.orcaWorktreeId,
+            orcaIsBot: session.orcaIsBot,
+            orcaBotName: session.orcaIsBot ? (session.orcaBotName ?? session.orcaWorkspace) : nil,
+            orcaIsBotHome: session.orcaIsBotHome,
+            orcaTabLabel: session.orcaTabLabel,
+            cwd: session.cwd,
             timestamp: session.lastActivity
         )
         preferCompletionBanner = true
@@ -2854,10 +2890,15 @@ final class NotchStore {
         let liveCtxLabel = liveSession.contextUsedTokens > 0 ? liveSession.formattedTokens : nil
         let liveRec = liveSession.effectiveRecommendation(warn: settings.contextWarnPercent, critical: settings.contextCriticalPercent)
         let liveIsError = banner.isErrorAlert || (liveSession.lastErrorText != nil)
+        let liveBotName = liveSession.orcaIsBot ? (liveSession.orcaBotName ?? liveSession.orcaWorkspace) : nil
         guard liveSession.title != banner.title
             || liveRec != banner.recommendation
             || liveCtxLabel != banner.contextLabel
-            || liveIsError != banner.isErrorAlert else {
+            || liveIsError != banner.isErrorAlert
+            || liveSession.orcaTabLabel != banner.orcaTabLabel
+            || liveBotName != banner.orcaBotName
+            || liveSession.orcaIsBot != banner.orcaIsBot
+            || liveSession.orcaIsBotHome != banner.orcaIsBotHome else {
             return banner
         }
         return NewReplyBanner(
@@ -2875,6 +2916,10 @@ final class NotchStore {
             orcaSessionId: liveSession.orcaSessionId ?? banner.orcaSessionId,
             orcaWorktreeId: liveSession.orcaWorktreeId ?? banner.orcaWorktreeId,
             orcaBadgeText: liveSession.orcaBadgeText ?? banner.orcaBadgeText,
+            orcaIsBot: liveSession.orcaIsBot,
+            orcaBotName: liveBotName ?? (liveSession.orcaIsBot ? banner.orcaBotName : nil),
+            orcaIsBotHome: liveSession.orcaIsBotHome,
+            orcaTabLabel: liveSession.orcaTabLabel ?? banner.orcaTabLabel,
             needsUserReply: banner.needsUserReply,
             isErrorAlert: liveIsError,
             timestamp: banner.timestamp
@@ -3138,6 +3183,10 @@ final class NotchStore {
                     orcaSessionId: s.orcaSessionId,
                     orcaWorktreeId: s.orcaWorktreeId,
                     orcaBadgeText: s.orcaBadgeText,
+                    orcaIsBot: s.orcaIsBot,
+                    orcaBotName: s.orcaIsBot ? (s.orcaBotName ?? s.orcaWorkspace) : nil,
+                    orcaIsBotHome: s.orcaIsBotHome,
+                    orcaTabLabel: s.orcaTabLabel,
                     needsUserReply: true,
                     timestamp: Date()
                 )
@@ -3235,6 +3284,13 @@ final class NotchStore {
                 vendor: fyi.vendor,
                 title: fyi.title,
                 summary: summaryText.isEmpty ? (fyi.conciseSummaryLine ?? "任务已完成") : summaryText,
+                orcaSessionId: fyi.orcaSessionId,
+                orcaWorktreeId: fyi.orcaWorktreeId,
+                orcaIsBot: fyi.orcaIsBot,
+                orcaBotName: fyi.orcaIsBot ? (fyi.orcaBotName ?? fyi.orcaWorkspace) : nil,
+                orcaIsBotHome: fyi.orcaIsBotHome,
+                orcaTabLabel: fyi.orcaTabLabel,
+                cwd: fyi.cwd,
                 timestamp: Date()
             )
             if let noticeId = completionNotice?.id {
@@ -3558,6 +3614,9 @@ final class NotchStore {
                 }
                 if self.localQuotas != snap.quotas { self.localQuotas = snap.quotas }
                 if self.todayTotalTokens != snap.todayTotalTokens { self.todayTotalTokens = snap.todayTotalTokens }
+                if self.hasMultiTabNonBotWorktreeFromDB != snap.hasMultiTabNonBotWorktree {
+                    self.hasMultiTabNonBotWorktreeFromDB = snap.hasMultiTabNonBotWorktree
+                }
                 let projectedSessions = self.sessions
                 self.syncPendingReviews(in: projectedSessions)
                 self.checkContextEscalation(in: projectedSessions)

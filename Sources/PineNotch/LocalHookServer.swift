@@ -167,6 +167,8 @@ final class LocalHookServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(fd: clientFD)
             }
@@ -175,6 +177,10 @@ final class LocalHookServer: @unchecked Sendable {
 
     private func handleClient(fd: Int32) {
         let responder = OneShotSocketResponder(fd: fd)
+        // 读取首包阶段设置 2s 超时，防止异常半开连接长期阻塞工作线程
+        var readTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &readTimeout, socklen_t(MemoryLayout<timeval>.size))
+
         var buffer = [UInt8](repeating: 0, count: 8192)
         var data = Data()
         while true {
@@ -185,6 +191,15 @@ final class LocalHookServer: @unchecked Sendable {
             } else {
                 break
             }
+        }
+
+        // 首包读完后清零超时，避免干扰后续阻塞审批流的连接生命周期
+        var zeroTimeout = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        guard !data.isEmpty else {
+            responder.cancelAndClose()
+            return
         }
 
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

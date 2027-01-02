@@ -39,6 +39,23 @@ struct PrivacyGuardTests {
         #expect(!p.contains("secret-app"))
         let t = PrivacyMasker.maskToast("已复制 /Users/alice/x.txt 给 alice@example.com", enabled: true)
         #expect(!t.contains("alice"))
+
+        let longTitle = String(repeating: "非常私密的客户合同审阅与内部财务定价策略复盘", count: 14) // > 240 字
+        let longToast = PrivacyMasker.maskToast("已切回 Orca 工作区，「\(longTitle)」标签页已关闭，请在右侧「智能体会话历史」中重新打开", enabled: true)
+        #expect(!longToast.contains("客户合同"))
+        #expect(!longToast.contains("内部财务"))
+        #expect(longToast.contains("「智能体会话历史」"))
+
+        // 单字标题与带嵌套引号的标题同样必须完整脱敏
+        let singleChar = PrivacyMasker.maskToast("已切回 Orca，请在左侧栏点选「秘」", enabled: true)
+        #expect(!singleChar.contains("「秘」"))
+        let nestedRaw = OrcaBridge.sanitizeTitleForQuotedHint("内部「甲方」底价")
+        let nestedToast = PrivacyMasker.maskToast("已切回 Orca 工作区，若标签页未切到位请点击顶栏「\(nestedRaw)」", enabled: true)
+        #expect(!nestedToast.contains("甲方"))
+        #expect(!nestedToast.contains("底价"))
+        let pinToast = PrivacyMasker.maskToast("已钉入「待处理」：「甲方报价草案」", enabled: true)
+        #expect(pinToast.contains("「待处理」"))
+        #expect(!pinToast.contains("甲方报价"))
     }
 
     @Test func blindApprovalAndAnswerBlocked() {

@@ -1101,7 +1101,13 @@ enum DirectReplyExecutor {
             return false
         }
         if let data = effectivePrompt.data(using: .utf8) {
-            stdinPipe.fileHandleForWriting.write(data)
+            do {
+                try stdinPipe.fileHandleForWriting.write(contentsOf: data)
+            } catch {
+                try? stdinPipe.fileHandleForWriting.close()
+                if proc.isRunning { proc.terminate() }
+                return false
+            }
         }
         try? stdinPipe.fileHandleForWriting.close()
 

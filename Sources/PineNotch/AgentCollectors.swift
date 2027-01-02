@@ -6,6 +6,7 @@ struct CollectedSnapshot {
     let sessions: [AgentSessionItem]
     let quotas: [VendorQuotaItem]
     let todayTotalTokens: Int
+    var hasMultiTabNonBotWorktree: Bool = false
 }
 
 enum AgentCollectors {
@@ -259,10 +260,14 @@ enum AgentCollectors {
             .filter { $0.lastActivity >= startOfToday }
             .reduce(0) { $0 + $1.contextUsedTokens }
 
+        let activeNonBotWts = Set(orcaSessions.compactMap { $0.orcaIsBot ? nil : $0.orcaWorktreeId })
+        let hasMultiTabNonBot = orcaRunning ? OrcaBridge.hasMultiTabNonBotWorktree(activeWorktreeIds: activeNonBotWts) : false
+
         return CollectedSnapshot(
             sessions: sessions,
             quotas: quotas,
-            todayTotalTokens: todayTokens
+            todayTotalTokens: todayTokens,
+            hasMultiTabNonBotWorktree: hasMultiTabNonBot
         )
     }
 
@@ -2232,7 +2237,7 @@ enum WindowActivator {
                 title: item.title,
                 tabLabel: item.orcaTabLabel,
                 isBot: item.orcaIsBot,
-                botName: item.orcaBotName ?? item.orcaWorkspace,
+                botName: item.orcaIsBot ? (item.orcaBotName ?? item.orcaWorkspace) : nil,
                 isBotHome: item.orcaIsBotHome
             ) { ok, hint in
                 if !ok, let hint, !hint.isEmpty {

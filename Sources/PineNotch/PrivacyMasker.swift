@@ -183,8 +183,11 @@ enum PrivacyMasker {
         var out = raw
         out = out.replacingOccurrences(of: #"/Users/[^\s」”'"]+"#, with: "~/Workspace/studio-app", options: .regularExpression)
         out = out.replacingOccurrences(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, with: "demo@studio.dev", options: .regularExpression)
-        let keepSystemTerms: Set<String> = ["待处理", "全部", "运行中", "去授权", "暂存", "额度", "演示模式"]
-        if let re = try? NSRegularExpression(pattern: #"「([^」]{2,40})」"#) {
+        let keepSystemTerms: Set<String> = [
+            "待处理", "全部", "运行中", "去授权", "暂存", "额度", "演示模式",
+            "辅助功能", "打开系统设置", "智能体会话历史",
+        ]
+        if let re = try? NSRegularExpression(pattern: #"「([^」]+)」"#) {
             let ns = out as NSString
             let matches = re.matches(in: out, range: NSRange(location: 0, length: ns.length))
             for m in matches.reversed() where m.numberOfRanges > 1 {

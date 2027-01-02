@@ -872,7 +872,7 @@ struct NotchView: View {
             let matched = done.sessionItemId.flatMap { sid in
                 store.sessions.first(where: { $0.id == sid })
                     ?? (store.focusedSession?.id == sid ? store.focusedSession : nil)
-            }
+            } ?? done.makeFallbackJumpSession()
             CompletionBannerCard(
                 notice: done,
                 remainingFyiCount: max(0, store.fyiCompletedCount - 1),
@@ -1580,13 +1580,13 @@ struct NotchView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 }
 
-                if !store.isAccessibilityTrusted && store.hasNonOrcaSessions && !store.showSettingsOverlay && store.selectedTab == .sessions {
+                if !store.isAccessibilityTrusted && store.needsAccessibilityPermissionPrompt && !store.showSettingsOverlay && store.selectedTab == .sessions {
                     // 未授辅助功能权限时仅在顶部展示 1 条精简提示（不再与卡片内部重复叠加）
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
                             .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.28))
-                        Text("缺少辅助功能权限，开启松果灵动岛后即可从岛内直接发送")
+                        Text(store.hasNonOrcaSessions ? "缺少辅助功能权限，开启后可切多标签页并从岛内直发" : "缺少辅助功能权限，开启后可在 Orca 多标签页间精准跳转")
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(Color(red: 1.0, green: 0.85, blue: 0.55))
                             .lineLimit(1)
@@ -2169,6 +2169,7 @@ struct NotchView: View {
         let attachedImgs = store.imagesForDraft(draftKey)
         let matchedSession = store.sessions.first(where: { $0.id == draftKey })
             ?? (store.focusedSession?.id == draftKey ? store.focusedSession : nil)
+        let jumpTarget = matchedSession ?? newReply.makeFallbackJumpSession()
         let isNeedsYou = (matchedSession?.orcaNeedsYouTitle != nil || matchedSession?.state == .waitingApproval)
         let activeQueue = isStandalone ? store.scopedPendingReplies : store.pendingReplies
         let activeIdx = isStandalone ? store.scopedActiveReplyIndex : store.activeReplyIndex
@@ -2198,7 +2199,7 @@ struct NotchView: View {
                     store.syncStandaloneBannerHeightIfNeeded()
                 }
             ),
-            onJump: matchedSession.map { sess in { onSelectSession(sess) } },
+            onJump: jumpTarget.map { sess in { onSelectSession(sess) } },
             onCollapseCard: isStandalone ? nil : { store.isReplyBannerCollapsed = true },
             onExpandComposer: { store.expandComposerForReplyBanner(newReply) },
             onCollapseComposer: { store.collapseComposerForReplyBanner(newReply) },
@@ -2523,6 +2524,7 @@ struct NotchView: View {
         let demo = store.settings.demoPrivacyMode
         let matched = store.sessions.first(where: { $0.id == banner.sessionItemId })
             ?? (store.focusedSession?.id == banner.sessionItemId ? store.focusedSession : nil)
+        let jumpTarget = matched ?? banner.makeFallbackJumpSession()
         let isNeedsYou = (matched?.orcaNeedsYouTitle != nil || matched?.state == .waitingApproval)
         let toneColor = isNeedsYou ? NotchPalette.amber : NotchPalette.emerald
         let queueCount = store.pendingReplies.count
@@ -2611,9 +2613,9 @@ struct NotchView: View {
                     .buttonStyle(.plain)
                     .fixedSize()
 
-                    if let matched {
+                    if let jumpTarget {
                         Button {
-                            onSelectSession(matched)
+                            onSelectSession(jumpTarget)
                         } label: {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 8.5, weight: .bold))

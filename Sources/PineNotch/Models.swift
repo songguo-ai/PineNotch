@@ -225,7 +225,48 @@ struct CompletionNotice: Identifiable, Equatable {
     let vendor: AgentVendor
     let title: String
     let summary: String
+    var orcaSessionId: String? = nil
+    var orcaWorktreeId: String? = nil
+    var orcaIsBot: Bool = false
+    var orcaBotName: String? = nil
+    var orcaIsBotHome: Bool = false
+    var orcaTabLabel: String? = nil
+    var cwd: String? = nil
     let timestamp: Date
+
+    func makeFallbackJumpSession() -> AgentSessionItem? {
+        guard let sid = orcaSessionId, !sid.isEmpty else { return nil }
+        return AgentSessionItem(
+            id: sessionItemId ?? "orca:\(sid)",
+            rawSessionId: sid,
+            vendor: vendor,
+            title: title,
+            cwd: cwd,
+            gitBranch: nil,
+            sentinelLevel: "normal",
+            sentinelRecommendation: nil,
+            compactCount: 0,
+            model: vendor.rawValue,
+            state: .completed,
+            currentTool: nil,
+            contextUsedTokens: 0,
+            contextWindowTokens: 0,
+            contextIsEstimated: false,
+            taskProgress: nil,
+            recentTools: [],
+            latestReply: summary,
+            lastSummaryParagraph: summary,
+            orcaSessionId: sid,
+            orcaWorkspace: orcaIsBot ? orcaBotName : nil,
+            orcaWorktreeId: orcaWorktreeId,
+            orcaIsBot: orcaIsBot,
+            orcaBotName: orcaIsBot ? orcaBotName : nil,
+            orcaIsBotHome: orcaIsBotHome,
+            orcaTabLabel: orcaTabLabel,
+            lastActivity: timestamp,
+            statusDetail: ""
+        )
+    }
 }
 
 /// 灵动岛回复框内已附带的待发图片草稿（支持与文字共存预览、多图叠加、发送时图文一次性合并投递）
@@ -249,15 +290,54 @@ struct NewReplyBanner: Identifiable, Equatable {
     let recommendation: SentinelRecommendation?
     /// 上下文占用精简标签（如 `177K / 1M`），让顶部已完成卡的「推荐压缩」有据可依
     var contextLabel: String? = nil
-    /// 若该会话由 Orca 托管，携带 Orca Session ID / Worktree 与身份标签（零切窗直发）
+    /// 若该会话由 Orca 托管，携带 Orca Session ID / Worktree 与身份标签（零切窗直发 + 截断列表外仍可精准跳转）
     var orcaSessionId: String? = nil
     var orcaWorktreeId: String? = nil
     var orcaBadgeText: String? = nil
+    var orcaIsBot: Bool = false
+    var orcaBotName: String? = nil
+    var orcaIsBotHome: Bool = false
+    var orcaTabLabel: String? = nil
     /// 该终稿是否明确在向用户提问或等待拍板（false = 纯汇报/完成知会，默认折叠输入框）
     var needsUserReply: Bool = true
     /// 该单卡是否为 Agent 执行报错异常告警（如模型不可用 / CLI 错误中断）
     var isErrorAlert: Bool = false
     let timestamp: Date
+
+    /// 当该会话滑出主列表前 20/24 条截断窗口时，仍可凭横幅自带的 Orca 路由元数据直接构造跳转目标
+    func makeFallbackJumpSession() -> AgentSessionItem? {
+        guard let sid = orcaSessionId, !sid.isEmpty else { return nil }
+        return AgentSessionItem(
+            id: sessionItemId,
+            rawSessionId: rawSessionId,
+            vendor: vendor,
+            title: title,
+            cwd: cwd,
+            gitBranch: nil,
+            sentinelLevel: "normal",
+            sentinelRecommendation: recommendation,
+            compactCount: 0,
+            model: vendor.rawValue,
+            state: .completed,
+            currentTool: nil,
+            contextUsedTokens: 0,
+            contextWindowTokens: 0,
+            contextIsEstimated: false,
+            taskProgress: nil,
+            recentTools: [],
+            latestReply: fullReply,
+            lastSummaryParagraph: summaryParagraph,
+            orcaSessionId: sid,
+            orcaWorkspace: orcaIsBot ? orcaBotName : nil,
+            orcaWorktreeId: orcaWorktreeId,
+            orcaIsBot: orcaIsBot,
+            orcaBotName: orcaIsBot ? orcaBotName : nil,
+            orcaIsBotHome: orcaIsBotHome,
+            orcaTabLabel: orcaTabLabel,
+            lastActivity: timestamp,
+            statusDetail: ""
+        )
+    }
 }
 
 /// 上下文水位伴随弹窗卡（切应用/切会话轻弹 + 水位跨档自动弹窗）
