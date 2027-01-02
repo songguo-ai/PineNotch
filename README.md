@@ -52,7 +52,7 @@ cd PineNotch
 
 不懂命令行也没关系，像装普通 Mac 软件一样 3 步搞定：
 
-1. 打开 [Releases 页面](https://github.com/songguo-ai/PineNotch/releases/latest)，下载最新 **`PineNotch-v1.1.3-macOS.dmg`**（或 `.zip`）。
+1. 打开 [Releases 页面](https://github.com/songguo-ai/PineNotch/releases/latest)，下载最新 **`PineNotch-v1.1.4-macOS.dmg`**（或 `.zip`）。
 2. 双击打开 `.dmg`，把 **`PineNotch.app`** 拖进右侧 **`Applications（应用程序）`** 文件夹。
 3. 在「应用程序」或聚焦搜索中打开 **松果灵动岛（PineNotch）**，顶部刘海区域即会出现灵动岛。
 
@@ -89,7 +89,7 @@ xattr -cr /Applications/PineNotch.app
 | **系统版本** | macOS 14.0 (Sonoma) 及以上 |
 | **芯片架构** | Apple Silicon (`arm64`，Release 预编译产物)；Intel Mac 可通过 `--from-source` 本地源码编译 |
 | **支持的 AI Agent** | **Claude Code**、**OpenAI Codex**（CLI / Desktop）、**Google Antigravity**、**Orca** |
-| **所需系统权限** | 1. **零权限即可运行**：本地会话监测、额度展示、暂存架、Orca 零切窗直发开箱即用。<br>2. **辅助功能权限（可选）**：仅在你希望从灵动岛向独立桌面客户端（Claude / Codex / Antigravity 原生窗口）直接发送回复或自动读取 Antigravity 设置页配额时按需授予。 |
+| **所需系统权限** | 1. **零权限即可运行**：本地会话监测、额度展示、暂存架、Orca 零切窗直发开箱即用。<br>2. **辅助功能权限（可选）**：仅在你希望从灵动岛向独立桌面客户端（Claude / Codex / Antigravity 原生窗口）直接发送回复、自动切到 Orca 多标签页或 Bot 内指定聊天，或自动读取 Antigravity 设置页配额时按需授予。 |
 | **隐私说明** | 默认纯本地运行，不收集遥测。配置、缓存与本地 Hook Socket 存放在 `~/.pinenotch/`（独立 Bundle ID：`ai.songguo.pinenotch`）。本软件的全部外发网络请求仅包含以下三类：<br>1. **轻量版本检查（默认开启，可随时关闭）**：启动或系统唤醒后每 24 小时最多向 `api.github.com` 查询一次最新 Release 版本号（仅附带应用版本号与 ETag，不携带任何用户、对话、路径或设备标识，绝不自动下载或静默覆盖；可在设置「版本与更新」中随时关闭）。<br>2. **官方额度查询（仅检测到本机凭据时直连）**：检测到本机已登录 Claude Code / Codex 凭据时，直接使用你本人的只读凭据向 Anthropic / OpenAI 官方接口查询账号剩余额度，不经过任何第三方中转。<br>3. **离桌手机推送（默认关闭，需手动开启）**：默认只发送「任务完成 / 等待审批 / 等待回答」这类事件类型，不带任务标题、命令或题目；只有你在设置里打开「推送附带任务详情」后，这些内容才会发到你配置的飞书 / Bark / Telegram。推送地址与密钥的存放位置：带 Apple 开发者签名的正式版存进 macOS 钥匙串；开源自编译 / 自签版存进只有当前用户能读写的 `~/.pinenotch/credentials.json`（权限 `0600`，目录 `0700`，跟随 `PINENOTCH_HOME`），这样升级时不会反复弹系统密码框。两种方式都不会写进明文偏好配置（UserDefaults）。 |
 
 ---

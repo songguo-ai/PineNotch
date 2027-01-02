@@ -49,7 +49,7 @@ cd PineNotch
 
 ## Option 3: No-Code Install (GitHub Releases)
 
-1. Download **`PineNotch-v1.1.3-macOS.dmg`** (or `.zip`) from the [latest Release](https://github.com/songguo-ai/PineNotch/releases/latest).
+1. Download **`PineNotch-v1.1.4-macOS.dmg`** (or `.zip`) from the [latest Release](https://github.com/songguo-ai/PineNotch/releases/latest).
 2. Open the `.dmg` and drag **`PineNotch.app`** into **`Applications`**.
 3. Launch **PineNotch** from Applications or Spotlight.
 
@@ -86,7 +86,7 @@ xattr -cr /Applications/PineNotch.app
 | **macOS** | macOS 14.0 (Sonoma) or newer |
 | **Architecture** | Apple Silicon (`arm64`) prebuilt Release; Intel Macs can build locally with `--from-source` |
 | **Supported Agents** | **Claude Code**, **OpenAI Codex** (CLI / Desktop), **Google Antigravity**, **Orca** |
-| **Permissions** | **Optional Accessibility** only if you want direct inline sending to standalone desktop apps (Claude / Codex / Antigravity) or reading Antigravity's settings quota text. Orca sessions send with zero window switching via CLI. |
+| **Permissions** | **Optional Accessibility** only if you want direct inline sending to standalone desktop apps (Claude / Codex / Antigravity), automatic switching across Orca multi-tab / Bot threads, or reading Antigravity's settings quota text. Orca sessions send with zero window switching via CLI. |
 | **Privacy** | Local by default, no analytics or telemetry. Caches, preferences, and the local socket live under `~/.pinenotch/` (`ai.songguo.pinenotch`). All outbound network requests fall into three categories:<br>1. **Lightweight update check (on by default, toggleable in Settings)**: checks `api.github.com` for the latest GitHub Release at most once per 24 hours after launch or wake, sending only the app version and ETag—never user, session, path, or device data—and never downloads or overwrites automatically.<br>2. **Official quota queries (direct, only when local credentials exist)**: when local Claude Code or Codex login credentials are present, queries Anthropic / OpenAI official endpoints directly with your own read-only credentials to display remaining quota, with no third-party relay.<br>3. **Optional Away Push (off by default)**: when enabled, it sends only the event type (task finished / waiting for approval / waiting for an answer), never task titles, commands, or questions; those details are sent to your Feishu / Bark / Telegram endpoint only if you enable "Include task details in push". Where push endpoints and tokens are stored: builds signed with an Apple Developer Team ID use the macOS Keychain; open-source self-built / ad-hoc signed builds use `~/.pinenotch/credentials.json`, readable only by your user (file `0600`, folder `0700`, follows `PINENOTCH_HOME`), so upgrades never trigger repeated system password prompts. Neither ever writes them to plain-text preferences (UserDefaults). |
 
 ---
